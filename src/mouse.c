@@ -320,6 +320,21 @@ void extract_report_values(uint8_t *raw_report, int len, device_t *state, mouse_
     extract_value(uses_id, &values->wheel, &mouse->wheel, raw_report, len);
     extract_value(uses_id, &values->pan, &mouse->pan, raw_report, len);
 
+    /* Normalize hi-res scroll to standard notches. Standard mice have
+       wheel_divider == 0 (memset), pass through unchanged. Accumulate the
+       remainder so devices reporting 1/16-notch steps still scroll. */
+    if (mouse->has_resolution_multiplier && mouse->wheel_divider > 1u) {
+        int32_t divider = (int32_t)mouse->wheel_divider;
+
+        int32_t wheel_total = mouse->wheel_remainder + values->wheel;
+        values->wheel = wheel_total / divider;
+        mouse->wheel_remainder = wheel_total % divider;
+
+        int32_t pan_total = mouse->pan_remainder + values->pan;
+        values->pan = pan_total / divider;
+        mouse->pan_remainder = pan_total % divider;
+    }
+
     if (!extract_value(uses_id, &values->buttons, &mouse->buttons, raw_report, len)) {
         values->buttons = state->mouse_buttons;
     }
