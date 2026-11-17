@@ -12,41 +12,50 @@
 #include "main.h"
 
 /* Given a value struct with size and offset in bits, find and return a value from the HID report */
-int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
+int32_t get_report_value(uint8_t *report, int len, report_val_t *val, bool is_signed) {
+    if (report == NULL || val == NULL || len <= 0)
+        return 0;
+
+    if (val->size == 0 || val->size > 32)
+        return 0;
+
     /* Calculate the bit offset within the byte */
-    uint16_t offset_in_bits = val->offset % 8;
+    uint16_t offset_in_bits = val->offset % 8u;
 
     /* Calculate the remaining bits in the first byte */
-    uint16_t remaining_bits = 8 - offset_in_bits;
+    uint16_t remaining_bits = 8u - offset_in_bits;
 
     /* Calculate the byte offset in the array */
     uint16_t byte_offset = val->offset >> 3;
 
-    if (byte_offset >= len)
+    if ((int)byte_offset >= len)
         return 0;
 
-    /* Create a mask for the specified number of bits */
-    uint32_t mask = (1u << val->size) - 1;
+    /* Create a mask for the specified number of bits without shifting >= 32 */
+    uint32_t mask = (val->size == 32) ? 0xFFFFFFFFu : ((1u << val->size) - 1u);
 
-    /* Initialize the result value with the bits from the first byte */
-    int32_t result = report[byte_offset] >> offset_in_bits;
+    /* Initialize the result value with the bits from the first byte (unsigned shifts only) */
+    uint32_t raw = (uint32_t)report[byte_offset] >> offset_in_bits;
 
     /* Move to the next byte and continue fetching bits until the desired length is reached */
-    while (val->size > remaining_bits && byte_offset + 1 < len) {
-        result |= report[++byte_offset] << remaining_bits;
-        remaining_bits += 8;
+    while (val->size > remaining_bits && (int)byte_offset + 1 < len) {
+        raw |= ((uint32_t)report[++byte_offset]) << remaining_bits;
+        remaining_bits += 8u;
     }
 
     /* Apply the mask to retain only the desired number of bits */
-    result = result & mask;
+    raw &= mask;
 
-    /* Special case if our result is negative.
-       Check if the most significant bit of 'val' is set */
-    if (result & ((mask >> 1) + 1)) {
-        /* If it is set, sign-extend 'val' by filling the higher bits with 1s */
-        result |= (0xFFFFFFFFU << val->size);
+    /* Sign-extend only signed fields narrower than 32 bits */
+    if (is_signed && val->size < 32) {
+        uint32_t sign_bit = 1u << (val->size - 1u);
+        if (raw & sign_bit) {
+            raw |= ~mask;
+        }
     }
 
+    int32_t result;
+    memcpy(&result, &raw, sizeof(result));
     return result;
 }
 
@@ -180,11 +189,9 @@ void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid
 }
 
 void handle_buttons(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
-    /* Constant is normally used for padding with mouse buttons, aggregate to simplify things */
-    if (src->item_type == CONSTANT) {
-        iface->mouse.buttons.size += src->size;
+    /* Ignore constant padding items so they don't inflate buttons.size or leak padding bits */
+    if (src->item_type == CONSTANT)
         return;
-    }
 
     iface->mouse.buttons = *src;
 
@@ -313,7 +320,7 @@ int32_t extract_bit_variable(
         if (byte_index >= report_length)
             break;
 
-        if (raw_report[byte_index] & (1 << bit_index)) {
+        if (raw_report[byte_index] & (1u << bit_index)) {
             dst[key_count++] = (uint8_t)(block->usage_min + block_bit);
         }
     }
