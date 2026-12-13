@@ -127,9 +127,8 @@ void tud_hid_set_report_cb(uint8_t instance,
 
     global_state.keyboard_leds_desired[BOARD_ROLE] = leds;
 
-    /* If the board has a keyboard connected directly, restore those leds. */
-    if (global_state.keyboard_connected && CURRENT_BOARD_IS_ACTIVE_OUTPUT)
-        restore_leds(&global_state);
+    /* Core 1's led_sync_task() syncs keyboard_leds_desired to the local USB host
+       keyboard safely from Core 1 (avoiding cross-core tuh_hid_set_report() from Core 0). */
 
     /* Always send to the other one, so it is aware of the change */
     send_value(leds, KBD_SET_REPORT_MSG);

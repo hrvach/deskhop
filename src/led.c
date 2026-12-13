@@ -19,18 +19,36 @@ static const uint64_t long_idle_timeout_us = 120 * short_idle_timeout_us;
  * ==================================================== */
 
 void set_keyboard_leds(uint8_t requested_led_state, device_t *state) {
-    static uint8_t new_led_value;
+    static uint8_t led_buf[2];
 
-    new_led_value = requested_led_state;
-    if (state->keyboard_connected) {
-        if(tuh_hid_set_report(state->kbd_dev_addr,
-                              state->kbd_instance,
-                              0,
-                              HID_REPORT_TYPE_OUTPUT,
-                              &new_led_value,
-                              sizeof(uint8_t)))
+    if (!state->keyboard_connected)
+        return;
 
-            state->keyboard_leds_actual[BOARD_ROLE] = requested_led_state;
+    uint8_t report_id = 0;
+    if (state->kbd_dev_addr >= 1 && state->kbd_dev_addr <= MAX_DEVICES &&
+        state->kbd_instance < MAX_INTERFACES) {
+        hid_interface_t *iface = &state->iface[state->kbd_dev_addr - 1][state->kbd_instance];
+        if (iface->uses_report_id && iface->protocol != HID_PROTOCOL_BOOT)
+            report_id = iface->keyboards[PRIMARY_KEYBOARD].report_id;
+    }
+
+    uint16_t len;
+    if (report_id != 0) {
+        led_buf[0] = report_id;
+        led_buf[1] = requested_led_state;
+        len = 2;
+    } else {
+        led_buf[0] = requested_led_state;
+        len = 1;
+    }
+
+    if (tuh_hid_set_report(state->kbd_dev_addr,
+                           state->kbd_instance,
+                           report_id,
+                           HID_REPORT_TYPE_OUTPUT,
+                           led_buf,
+                           len)) {
+        state->keyboard_leds_actual[BOARD_ROLE] = requested_led_state;
     }
 }
 
@@ -70,8 +88,8 @@ void restore_leds(device_t *state) {
     state->onboard_led_state = onboard_led_should_be_on(state);
     gpio_put(GPIO_LED_PIN, state->onboard_led_state);
 
-    /* Light up appropriate keyboard leds (if it's connected locally) */
-    if (state->keyboard_connected) {
+    /* Light up appropriate keyboard leds safely from Core 1 (Core 0 defers to Core 1 led_sync_task) */
+    if (state->keyboard_connected && get_core_num() == 1) {
         uint8_t leds = state->keyboard_leds_desired[state->active_output];
         set_keyboard_leds(leds, state);
     }
@@ -94,6 +112,10 @@ void blink_led(device_t *state) {
 
 void led_sync_task(device_t *state) {
     update_onboard_led(state);
+
+    /* Avoid competing with led_blinking_task() Control EP0 keyboard LED transfers */
+    if (state->blinks_left > 0)
+        return;
 
     /* Check if keyboard LEDs need to be updated */
     if (state->keyboard_connected) {
