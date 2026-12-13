@@ -22,32 +22,32 @@ int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
     /* Calculate the byte offset in the array */
     uint16_t byte_offset = val->offset >> 3;
 
-    if (byte_offset >= len)
+    if (byte_offset >= len || val->size == 0)
         return 0;
 
-    /* Create a mask for the specified number of bits */
-    uint32_t mask = (1u << val->size) - 1;
+    /* Create a mask for the specified number of bits (guard 32-bit shift UB) */
+    uint32_t mask = (val->size >= 32) ? 0xFFFFFFFFu : ((1u << val->size) - 1u);
 
     /* Initialize the result value with the bits from the first byte */
-    int32_t result = report[byte_offset] >> offset_in_bits;
+    uint32_t result = (uint32_t)report[byte_offset] >> offset_in_bits;
 
     /* Move to the next byte and continue fetching bits until the desired length is reached */
     while (val->size > remaining_bits && byte_offset + 1 < len) {
-        result |= report[++byte_offset] << remaining_bits;
+        result |= (uint32_t)report[++byte_offset] << remaining_bits;
         remaining_bits += 8;
     }
 
     /* Apply the mask to retain only the desired number of bits */
-    result = result & mask;
+    result &= mask;
 
     /* Special case if our result is negative.
        Check if the most significant bit of 'val' is set */
-    if (result & ((mask >> 1) + 1)) {
+    if (val->size < 32 && (result & (1u << (val->size - 1)))) {
         /* If it is set, sign-extend 'val' by filling the higher bits with 1s */
-        result |= (0xFFFFFFFFU << val->size);
+        result |= ~mask;
     }
 
-    return result;
+    return (int32_t)result;
 }
 
 /* After processing the descriptor, assign the values so we can later use them to interpret reports */
