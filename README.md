@@ -148,6 +148,8 @@ To keep things as simple as possible for DIY builds, the traces were kept on one
 
 USB D+/D- differential lines should be identical in length, but they are slightly asymmetrical on purpose to counter the length difference on the corresponding GPIO traces PICO PCB itself, so the overall lengths should match.
 
+When rerouting the carrier, check the full path before adding a meander. For each board, subtract the D- delay from the D+ delay, then add the two signed differences. If the stackups differ, use each board’s own delay per unit length. Matching the carrier alone can undo the Pico compensation.
+
 Zd (differential impedance) is aimed as 90 ohm (managed to get ~107, close enough :)).
 
 The thickness is designed to be 1.6 mm for snap-fit to work as expected.
