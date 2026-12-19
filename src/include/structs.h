@@ -112,9 +112,13 @@ typedef struct {
 
     int16_t pointer_x; // Store and update the location of our mouse pointer
     int16_t pointer_y;
-    int16_t mouse_buttons; // Store and update the state of mouse buttons
-    uint8_t mouse_instance; // Source of the current buttons, MAX_INTERFACES for UART
-    uint8_t mouse_mode;     // HID mode used for the last mouse input
+    int16_t last_absolute_x; // Last absolute position queued by the input core
+    int16_t last_absolute_y;
+    int16_t mouse_buttons; // Combined button state exposed by the API
+    uint8_t physical_buttons[MAX_INTERFACES]; // Raw buttons per local TinyUSB instance
+    uint8_t held_at_switch[MAX_INTERFACES]; // Ignore until physically released
+    uint8_t remote_buttons[2]; // Received from the peer, indexed by HID mode
+    uint8_t output_buttons[2]; // Last buttons queued for each HID mode
 
     config_t config;       // Device configuration, loaded from flash or defaults used
     queue_t hid_queue_out; // Queue that stores outgoing hid messages

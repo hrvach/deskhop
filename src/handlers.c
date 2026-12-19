@@ -69,6 +69,7 @@ void switchlock_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
 /* This key combo toggles gaming mode */
 void toggle_gaming_mode_handler(device_t *state, hid_keyboard_report_t *report) {
     state->gaming_mode ^= 1;
+    release_inactive_mouse_mode(state);
     send_value(state->gaming_mode, GAMING_MODE_MSG);
 };
 
@@ -175,16 +176,22 @@ void handle_keyboard_uart_msg(uart_packet_t *packet, device_t *state) {
 
 /* Function handles received mouse moves from the other board */
 void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
-    mouse_report_t *mouse_report = (mouse_report_t *)packet->data;
-    queue_mouse_report(mouse_report, state);
+    /* A report already in flight must not re-press buttons on the old host. */
+    if (!CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+        return;
 
-    state->pointer_x       = mouse_report->x;
-    state->pointer_y       = mouse_report->y;
-    state->mouse_buttons   = mouse_report->buttons;
-    state->mouse_instance  = MAX_INTERFACES;
-    state->mouse_mode      = mouse_report->mode;
+    mouse_report_t report;
+    memcpy(&report, packet->data, sizeof(report));
+    if (report.mode != ABSOLUTE && report.mode != RELATIVE)
+        return;
 
-    state->last_activity[BOARD_ROLE] = time_us_64();
+    if (report.mode == ABSOLUTE) {
+        state->pointer_x = report.x;
+        state->pointer_y = report.y;
+    }
+    state->remote_buttons[report.mode] = report.buttons;
+    report.buttons = combined_mouse_buttons(state, report.mode);
+    output_mouse_report(&report, state);
 }
 
 /* The old output must receive the button release, even for a remote hotkey. */
@@ -192,8 +199,9 @@ static void change_output(device_t *state, uint8_t new_output) {
     if (state->active_output == new_output)
         return;
 
-    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
-        release_mouse_buttons(state);
+    /* Mask each local source independently, even if its last report was idle. */
+    memcpy(state->held_at_switch, state->physical_buttons, sizeof(state->held_at_switch));
+    release_mouse_buttons(state);
 
     state->active_output = new_output;
 }
@@ -293,6 +301,7 @@ void handle_proxy_msg(uart_packet_t *packet, device_t *state) {
 /* Process relative mouse command */
 void handle_toggle_gaming_msg(uart_packet_t *packet, device_t *state) {
     state->gaming_mode = packet->data[0];
+    release_inactive_mouse_mode(state);
 }
 
 /* Process api communication messages */

@@ -199,6 +199,16 @@ static void select_remaining_keyboard(uint8_t removed) {
     }
 }
 
+static bool any_mouse_connected(void) {
+    for (uint8_t dev = 0; dev < MAX_DEVICES; ++dev) {
+        for (uint8_t i = 0; i < MAX_INTERFACES; ++i) {
+            if (global_state.iface[dev][i].mouse.is_found)
+                return true;
+        }
+    }
+    return false;
+}
+
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
@@ -213,21 +223,22 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
         global_state.kbd_instance == instance)
         select_remaining_keyboard(instance);
 
-    if (global_state.mouse_instance == instance)
-        release_mouse_buttons(&global_state);
+    disconnect_mouse(&global_state, instance);
 
-    if (itf_protocol == HID_ITF_PROTOCOL_MOUSE || iface->mouse.is_found)
-        global_state.mouse_connected = false;
-
-    /* Also clear the interface structure, otherwise plugging something else later
-       might be a fun (and confusing) experience */
-    memset(iface, 0, sizeof(hid_interface_t));
+    memset(iface, 0, sizeof(*iface));
+    global_state.mouse_connected = any_mouse_connected();
 }
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
+        return;
+
+    /* Do not record a mouse descriptor for an interface we won't poll. */
+    if (global_state.config.enforce_ports &&
+        ((itf_protocol == HID_ITF_PROTOCOL_KEYBOARD && BOARD_ROLE == OUTPUT_B) ||
+         (itf_protocol == HID_ITF_PROTOCOL_MOUSE && BOARD_ROLE == OUTPUT_A)))
         return;
 
     /* Get interface information */
@@ -240,9 +251,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
 
     switch (itf_protocol) {
         case HID_ITF_PROTOCOL_KEYBOARD:
-            if (global_state.config.enforce_ports && BOARD_ROLE == OUTPUT_B)
-                return;
-
             if (global_state.config.force_kbd_boot_protocol)
                 tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_BOOT);
 
@@ -253,9 +261,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
             break;
 
         case HID_ITF_PROTOCOL_MOUSE:
-            if (global_state.config.enforce_ports && BOARD_ROLE == OUTPUT_A)
-                return;
-
             if (global_state.config.force_mouse_boot_mode) {
                 /* User requested boot mode - simpler protocol for compatibility.
                    Note: many mice still send wheel data even in boot mode. */
@@ -267,7 +272,8 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
                     tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_REPORT);
                 }
             }
-            global_state.mouse_connected = true;
+            /* Boot mice need not expose a parseable button descriptor. */
+            iface->mouse.is_found = true;
             break;
 
         case HID_ITF_PROTOCOL_NONE:

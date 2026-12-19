@@ -152,9 +152,6 @@ enum screen_pos_e update_mouse_position(device_t *state, mouse_values_t *values)
     state->pointer_x = move_and_keep_on_screen(state->pointer_x, offset_x);
     state->pointer_y = move_and_keep_on_screen(state->pointer_y, offset_y);
 
-    /* Update buttons state */
-    state->mouse_buttons = values->buttons;
-
     return switch_direction;
 }
 
@@ -162,8 +159,28 @@ static uint8_t local_mouse_mode(const device_t *state) {
     return (state->relative_mouse || state->gaming_mode) ? RELATIVE : ABSOLUTE;
 }
 
+uint8_t combined_mouse_buttons(const device_t *state, uint8_t mode) {
+    uint8_t buttons = state->remote_buttons[mode];
+    if (mode == local_mouse_mode(state)) {
+        for (uint8_t i = 0; i < MAX_INTERFACES; ++i)
+            buttons |= state->physical_buttons[i] & ~state->held_at_switch[i];
+    }
+    return buttons;
+}
+
 /* If we are active output, queue packet to mouse queue, else send them through UART */
 void output_mouse_report(mouse_report_t *report, device_t *state) {
+    if (report->mode != ABSOLUTE && report->mode != RELATIVE)
+        return;
+
+    /* Relative movement also updates pointer_x/y, but must not move a later
+       absolute release. Keep this snapshot in output order, including UART. */
+    if (report->mode == ABSOLUTE) {
+        state->last_absolute_x = report->x;
+        state->last_absolute_y = report->y;
+    }
+    state->output_buttons[report->mode] = report->buttons;
+    state->mouse_buttons = state->output_buttons[ABSOLUTE] | state->output_buttons[RELATIVE];
     if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         queue_mouse_report(report, state);
         state->last_activity[BOARD_ROLE] = time_us_64();
@@ -231,7 +248,7 @@ void switch_virtual_desktop_macos(device_t *state, int direction) {
         .x = (direction == LEFT) ? MIN_SCREEN_COORD : MAX_SCREEN_COORD,
         .y = MAX_SCREEN_COORD / 2,
         .mode = ABSOLUTE,
-        .buttons = state->mouse_buttons,
+        .buttons = state->output_buttons[ABSOLUTE],
     };
 
     uint16_t move = (direction == LEFT) ? -MACOS_SWITCH_MOVE_X : MACOS_SWITCH_MOVE_X;
@@ -260,6 +277,7 @@ void switch_virtual_desktop(device_t *state, output_t *output, int new_index, in
         case WINDOWS:
             /* TODO: Switch to relative-only if index > 1, but keep tabs to switch back */
             state->relative_mouse = (new_index > 1);
+            release_inactive_mouse_mode(state);
             break;
 
         case LINUX:
@@ -292,9 +310,13 @@ void do_screen_switch(device_t *state, int direction) {
     /* We want to jump in the direction of the other computer */
     if (output->pos != direction) {
         if (output->screen_index == 1) { /* We are at the border -> switch outputs */
-            /* No switching allowed if mouse button is held. Should only apply to the border! */
+            /* A hotkey hides held buttons from the host, not from the border lock. */
             if (state->mouse_buttons)
                 return;
+            for (uint8_t i = 0; i < MAX_INTERFACES; ++i) {
+                if (state->physical_buttons[i])
+                    return;
+            }
 
             switch_to_another_pc(state, output, 1 - state->active_output, direction);
         }
@@ -362,40 +384,75 @@ mouse_report_t create_mouse_report(device_t *state, mouse_values_t *values) {
     return mouse_report;
 }
 
-/* Release on the same HID interface without moving the pointer. */
-void release_mouse_buttons(device_t *state) {
-    if (!state->mouse_buttons)
+/* A release cannot introduce a cached physical press on a different mode. */
+static void send_button_change(device_t *state, uint8_t mode, uint8_t buttons) {
+    buttons &= state->output_buttons[mode];
+    if (state->output_buttons[mode] == buttons)
         return;
 
-    mouse_report_t report = {.mode = state->mouse_mode};
-    if (report.mode == ABSOLUTE) {
-        report.x = state->pointer_x;
-        report.y = state->pointer_y;
+    mouse_report_t report = {.mode = mode, .buttons = buttons};
+    if (mode == ABSOLUTE) {
+        report.x = state->last_absolute_x;
+        report.y = state->last_absolute_y;
     }
-
-    state->mouse_buttons = 0;
     output_mouse_report(&report, state);
+}
+
+/* Release local buttons on the old HID interface before the next movement. */
+void release_inactive_mouse_mode(device_t *state) {
+    uint8_t old_mode = local_mouse_mode(state) == RELATIVE ? ABSOLUTE : RELATIVE;
+    send_button_change(state, old_mode, state->remote_buttons[old_mode]);
+}
+
+void disconnect_mouse(device_t *state, uint8_t instance) {
+    if (instance >= MAX_INTERFACES)
+        return;
+
+    state->held_at_switch[instance] = 0;
+    if (!state->physical_buttons[instance])
+        return;
+
+    state->physical_buttons[instance] = 0;
+    uint8_t mode = local_mouse_mode(state);
+    send_button_change(state, mode, combined_mouse_buttons(state, mode));
+}
+
+/* On an output switch only the old host needs a release, never the peer. */
+void release_mouse_buttons(device_t *state) {
+    memset(state->remote_buttons, 0, sizeof(state->remote_buttons));
+    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
+        send_button_change(state, ABSOLUTE, 0);
+        send_button_change(state, RELATIVE, 0);
+    } else {
+        memset(state->output_buttons, 0, sizeof(state->output_buttons));
+        state->mouse_buttons = 0;
+    }
 }
 
 void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interface_t *iface) {
     mouse_values_t values = {0};
     device_t *state = &global_state;
 
+    if (itf >= MAX_INTERFACES)
+        return;
+
     bool has_buttons = extract_report_values(raw_report, len, &values, iface);
     bool moved = values.move_x || values.move_y || values.wheel || values.pan;
     if (!has_buttons && !moved)
         return; // No usable input: don't replay cached buttons after a mode change.
 
-    if (!has_buttons)
-        values.buttons = state->mouse_buttons;
+    if (has_buttons) {
+        state->physical_buttons[itf] = values.buttons;
+        state->held_at_switch[itf] &= values.buttons;
+    }
+    uint8_t mode = local_mouse_mode(state);
+    values.buttons = combined_mouse_buttons(state, mode);
 
     /* If nothing changed, don't send a report. This prevents composite keyboards
        (e.g. QMK) that expose a mouse HID interface from generating spurious
        absolute position reports when they send zero-movement mouse reports during
        keyboard events. */
-    if (values.move_x == 0 && values.move_y == 0 &&
-        values.wheel == 0 && values.pan == 0 &&
-        values.buttons == state->mouse_buttons) {
+    if (!moved && values.buttons == state->output_buttons[mode]) {
         return;
     }
 
@@ -404,8 +461,6 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
 
     /* Create the report for the output PC based on the updated values */
     mouse_report_t report = create_mouse_report(state, &values);
-    state->mouse_instance = itf;
-    state->mouse_mode = report.mode;
 
     /* Move the mouse, depending where the output is supposed to go */
     output_mouse_report(&report, state);
