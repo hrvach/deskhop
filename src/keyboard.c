@@ -157,7 +157,7 @@ hotkey_combo_t *check_all_hotkeys(hid_keyboard_report_t *report, device_t *state
 /* Update the keyboard state for a specific device */
 void update_kbd_state(device_t *state, hid_keyboard_report_t *report, uint8_t device_idx) {
     /* Ensure device_idx is within bounds */
-    if (device_idx >= MAX_DEVICES)
+    if (device_idx >= MAX_INTERFACES)
         return;
 
     /* Update the keyboard state for this device */
@@ -298,6 +298,19 @@ void send_key(hid_keyboard_report_t *report, device_t *state) {
         /* Send the combined report to ensure all keys are included */
         queue_packet((uint8_t *)&combined_report, KEYBOARD_REPORT_MSG, KBD_REPORT_LENGTH);
     }
+}
+
+/* Release only this interface's keys and keep the other keyboards held. */
+void release_keyboard(device_t *state, uint8_t instance) {
+    if (instance >= MAX_INTERFACES)
+        return;
+
+    hid_keyboard_report_t *report = &state->local_kbd_states[instance];
+    if (!keyboard_has_input(report))
+        return;
+
+    memset(report, 0, sizeof(*report));
+    send_key(report, state);
 }
 
 /* Decide if consumer control reports go local or to the other board */
