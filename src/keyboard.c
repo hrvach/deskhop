@@ -286,8 +286,13 @@ void queue_kbd_report(hid_keyboard_report_t *report, device_t *state) {
         return;
 
     /* Periodic all-keys-up reports are not user activity. */
-    if (keyboard_has_input(report))
+    if (keyboard_has_input(report)) {
         state->last_activity[BOARD_ROLE] = time_us_64();
+
+        /* Keep the final slot available for an all-keys-up report. */
+        if (queue_get_level(&state->kbd_queue) >= KBD_QUEUE_LENGTH - 1)
+            return;
+    }
 
     queue_try_add(&state->kbd_queue, report);
 }

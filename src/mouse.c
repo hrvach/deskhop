@@ -439,5 +439,9 @@ void queue_mouse_report(mouse_report_t *report, device_t *state) {
     if (!state->tud_connected)
         return;
 
+    /* A burst of drag events must leave room for the button release. */
+    if (report->buttons && queue_get_level(&state->mouse_queue) >= MOUSE_QUEUE_LENGTH - 1)
+        return;
+
     queue_try_add(&state->mouse_queue, report);
 }
