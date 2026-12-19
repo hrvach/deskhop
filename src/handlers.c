@@ -172,7 +172,6 @@ void handle_keyboard_uart_msg(uart_packet_t *packet, device_t *state) {
 
     /* Queue the combined report */
     queue_kbd_report(&combined_report, state);
-    state->last_activity[BOARD_ROLE] = time_us_64();
 }
 
 /* Function handles received mouse moves from the other board */

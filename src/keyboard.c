@@ -278,6 +278,10 @@ void queue_kbd_report(hid_keyboard_report_t *report, device_t *state) {
     if (!state->tud_connected)
         return;
 
+    /* Periodic all-keys-up reports are not user activity. */
+    if (keyboard_has_input(report))
+        state->last_activity[BOARD_ROLE] = time_us_64();
+
     queue_try_add(&state->kbd_queue, report);
 }
 
@@ -290,7 +294,6 @@ void send_key(hid_keyboard_report_t *report, device_t *state) {
     if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         /* Queue the combined report */
         queue_kbd_report(&combined_report, state);
-        state->last_activity[BOARD_ROLE] = time_us_64();
     } else {
         /* Send the combined report to ensure all keys are included */
         queue_packet((uint8_t *)&combined_report, KEYBOARD_REPORT_MSG, KBD_REPORT_LENGTH);
