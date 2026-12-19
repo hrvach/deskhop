@@ -11,6 +11,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <pico/critical_section.h>
 #include "flash.h"
 #include "packet.h"
 #include "screen.h"
@@ -120,6 +121,13 @@ typedef struct {
     queue_t kbd_queue;     // Queue that stores keyboard reports
     queue_t mouse_queue;   // Queue that stores mouse reports
     queue_t uart_tx_queue; // Queue that stores outgoing packets
+
+    /* Bounded spillover for the latest state of each HID interface. */
+    critical_section_t input_lock;
+    hid_keyboard_report_t pending_keyboard;
+    bool keyboard_overflow;
+    mouse_report_t pending_mouse[2];
+    uint8_t mouse_overflow;
 
     hid_interface_t iface[MAX_DEVICES][MAX_INTERFACES]; // Store info about HID interfaces
     uart_packet_t in_packet;

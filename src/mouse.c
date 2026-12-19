@@ -402,27 +402,59 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
  * Mouse Queue Section
  * ==================================================== */
 
-/* USB device core only. Absolute reports carry a position, not a delta. */
-static mouse_report_t last_mouse_report;
-static bool mouse_release_pending;
+/* The two mouse interfaces have independent button states. Only the USB
+   device core accesses these reports and the deferred release order. */
+static mouse_report_t last_mouse_report[2];
+static uint8_t release_order[2];
+static uint8_t release_count;
 
 void reset_mouse_queue(device_t *state) {
     mouse_report_t report;
+    memset(last_mouse_report, 0, sizeof(last_mouse_report));
     /* No absolute position has been sent yet, not even (0, 0). */
-    last_mouse_report = (mouse_report_t){.mode = RELATIVE};
-    mouse_release_pending = false;
+    last_mouse_report[ABSOLUTE].mode = RELATIVE;
+    release_count = 0;
     while (queue_try_remove(&state->mouse_queue, &report)) {}
 }
 
-static bool mouse_report_is_idle(const mouse_report_t *report) {
-    if (report->buttons || report->wheel || report->pan)
+static bool mouse_report_is_idle(const mouse_report_t *report, const mouse_report_t *last) {
+    /* Held buttons are not new input, even when another button is released. */
+    if ((report->buttons & ~last->buttons) || report->wheel || report->pan)
         return false;
 
     if (report->mode == RELATIVE)
         return !report->x && !report->y;
 
-    return last_mouse_report.mode == ABSOLUTE &&
-           report->x == last_mouse_report.x && report->y == last_mouse_report.y;
+    return last->mode == ABSOLUTE && report->x == last->x && report->y == last->y;
+}
+
+/* Keep one final snapshot per interface if the USB queue fills. Flush in
+   arrival order; a newer snapshot of the same interface replaces the old one. */
+static void enqueue_mouse(device_t *state, const mouse_report_t *report) {
+    mouse_report_t *pending = state->pending_mouse;
+
+    critical_section_enter_blocking(&state->input_lock);
+    uint8_t count = state->mouse_overflow;
+    while (count && queue_try_add(&state->mouse_queue, pending)) {
+        if (--count)
+            pending[0] = pending[1];
+    }
+
+    if (report && state->tud_connected && (count || !queue_try_add(&state->mouse_queue, report))) {
+        /* Synthetic movement is expendable. Never displace the other
+           interface's button state, or replay an old relative delta. */
+        if (!(report->mode & MOUSE_MODE_SCREENSAVER)) {
+            uint8_t keep = 0;
+            for (uint8_t i = 0; i < count; ++i) {
+                if (pending[i].mode != report->mode)
+                    pending[keep++] = pending[i];
+            }
+            pending[keep] = *report;
+            count = keep + 1;
+        }
+    }
+    state->mouse_overflow = count;
+    critical_section_exit(&state->input_lock);
 }
 
 void process_mouse_queue_task(device_t *state) {
@@ -431,50 +463,54 @@ void process_mouse_queue_task(device_t *state) {
     if (!state->tud_connected)
         return;
 
+    enqueue_mouse(state, NULL);
     bool suspended = tud_suspended();
-    if (mouse_release_pending && !suspended) {
-        report = last_mouse_report;
+    if (release_count && !suspended) {
+        report = last_mouse_report[release_order[0]];
     } else if (!queue_try_peek(&state->mouse_queue, &report)) {
         return;
     }
 
-    if (suspended) {
-        if (report.mode & MOUSE_MODE_SCREENSAVER) {
-            queue_try_remove(&state->mouse_queue, &report);
-        } else if (!mouse_report_is_idle(&report)) {
-            tud_remote_wakeup();
-        } else if (queue_try_remove(&state->mouse_queue, &report) &&
-                   last_mouse_report.buttons && last_mouse_report.mode == report.mode) {
-            /* Only the interface that sent the press needs a deferred release. */
-            last_mouse_report = report;
-            mouse_release_pending = true;
-        }
+    bool synthetic = report.mode & MOUSE_MODE_SCREENSAVER;
+    report.mode &= ~MOUSE_MODE_SCREENSAVER;
+    if ((synthetic && suspended) || (report.mode != ABSOLUTE && report.mode != RELATIVE)) {
+        queue_try_remove(&state->mouse_queue, &report);
         return;
     }
 
-    report.mode &= ~MOUSE_MODE_SCREENSAVER;
+    mouse_report_t *last = &last_mouse_report[report.mode];
+    if (suspended) {
+        if (!mouse_report_is_idle(&report, last)) {
+            tud_remote_wakeup();
+        } else if (queue_try_remove(&state->mouse_queue, &report) && last->buttons != report.buttons) {
+            /* Coalesce partial releases, retaining the first slot for each mode.
+               The next press is compared with this updated button state. */
+            *last = report;
+            if (release_count < ARRAY_SIZE(release_order) && !memchr(release_order, report.mode, release_count))
+                release_order[release_count++] = report.mode;
+        }
+        return;
+    }
 
     /* The keyboard interface cannot carry absolute mouse reports in boot mode. */
     if (report.mode != ABSOLUTE || tud_hid_n_get_protocol(ITF_NUM_HID) != HID_PROTOCOL_BOOT) {
         if (!tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan))
             return;
-        last_mouse_report = report;
+        *last = report;
     }
 
-    if (mouse_release_pending)
-        mouse_release_pending = false;
-    else
+    if (release_count) {
+        if (--release_count)
+            release_order[0] = release_order[1];
+    } else {
         queue_try_remove(&state->mouse_queue, &report);
+    }
 }
 
 void queue_mouse_report(mouse_report_t *report, device_t *state) {
-    /* It wouldn't be fun to queue up a bunch of messages and then dump them all on host */
-    if (!state->tud_connected)
+    /* The overflow buffer tracks exactly the two supported HID modes. */
+    if ((report->mode & ~MOUSE_MODE_SCREENSAVER) > RELATIVE)
         return;
 
-    /* A burst of drag events must leave room for the button release. */
-    if (report->buttons && queue_get_level(&state->mouse_queue) >= MOUSE_QUEUE_LENGTH - 1)
-        return;
-
-    queue_try_add(&state->mouse_queue, report);
+    enqueue_mouse(state, report);
 }

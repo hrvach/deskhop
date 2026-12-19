@@ -228,6 +228,7 @@ void initial_setup(device_t *state) {
     serial_init();
 
     /* Initialize keyboard and mouse queues */
+    critical_section_init(&state->input_lock);
     queue_init(&state->kbd_queue, sizeof(hid_keyboard_report_t), KBD_QUEUE_LENGTH);
     queue_init(&state->mouse_queue, sizeof(mouse_report_t), MOUSE_QUEUE_LENGTH);
 

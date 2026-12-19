@@ -139,16 +139,25 @@ void tud_hid_set_report_cb(uint8_t instance,
 void tud_mount_cb(void) {
     /* A new USB session must not replay input from the previous host. */
     hid_generic_pkt_t packet;
+    critical_section_enter_blocking(&global_state.input_lock);
+    global_state.tud_connected = false;
+    global_state.keyboard_overflow = false;
+    global_state.mouse_overflow = 0;
+    critical_section_exit(&global_state.input_lock);
     reset_kbd_queue(&global_state);
     reset_mouse_queue(&global_state);
     while (queue_try_remove(&global_state.hid_queue_out, &packet)) {}
 
+    critical_section_enter_blocking(&global_state.input_lock);
     global_state.tud_connected = true;
+    critical_section_exit(&global_state.input_lock);
 }
 
 /* Invoked when device is unmounted */
 void tud_umount_cb(void) {
+    critical_section_enter_blocking(&global_state.input_lock);
     global_state.tud_connected = false;
+    critical_section_exit(&global_state.input_lock);
 }
 
 #ifdef DH_DEBUG_CDC_FLASH
