@@ -137,12 +137,27 @@ void tud_hid_set_report_cb(uint8_t instance,
 
 /* Invoked when device is mounted */
 void tud_mount_cb(void) {
+    /* A new USB session must not replay input from the previous host. */
+    hid_generic_pkt_t packet;
+    critical_section_enter_blocking(&global_state.input_lock);
+    global_state.tud_connected = false;
+    global_state.keyboard_overflow = false;
+    global_state.mouse_overflow = 0;
+    critical_section_exit(&global_state.input_lock);
+    reset_kbd_queue(&global_state);
+    reset_mouse_queue(&global_state);
+    while (queue_try_remove(&global_state.hid_queue_out, &packet)) {}
+
+    critical_section_enter_blocking(&global_state.input_lock);
     global_state.tud_connected = true;
+    critical_section_exit(&global_state.input_lock);
 }
 
 /* Invoked when device is unmounted */
 void tud_umount_cb(void) {
+    critical_section_enter_blocking(&global_state.input_lock);
     global_state.tud_connected = false;
+    critical_section_exit(&global_state.input_lock);
 }
 
 #ifdef DH_DEBUG_CDC_FLASH
@@ -168,6 +183,32 @@ void tud_cdc_rx_cb(uint8_t itf) {
  * ===============  USB HOST Section  =============== *
  * ================================================== */
 
+/* If the LED target was removed, use another mounted keyboard if available. */
+static void select_remaining_keyboard(uint8_t removed) {
+    global_state.keyboard_connected = false;
+    for (uint8_t addr = 1; addr <= MAX_DEVICES; addr++) {
+        for (uint8_t i = 0; i < CFG_TUH_HID; i++) {
+            if (i == removed || tuh_hid_interface_protocol(addr, i) != HID_ITF_PROTOCOL_KEYBOARD)
+                continue;
+
+            global_state.kbd_dev_addr = addr;
+            global_state.kbd_instance = i;
+            global_state.keyboard_connected = true;
+            return;
+        }
+    }
+}
+
+static bool any_mouse_connected(void) {
+    for (uint8_t dev = 0; dev < MAX_DEVICES; ++dev) {
+        for (uint8_t i = 0; i < MAX_INTERFACES; ++i) {
+            if (global_state.iface[dev][i].mouse.is_found)
+                return true;
+        }
+    }
+    return false;
+}
+
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
@@ -176,28 +217,28 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
 
-    switch (itf_protocol) {
-        case HID_ITF_PROTOCOL_KEYBOARD:
-            global_state.keyboard_connected = false;
+    /* Composite devices may send keyboard reports on a non-keyboard interface. */
+    release_keyboard(&global_state, instance);
+    if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD && global_state.keyboard_connected &&
+        global_state.kbd_instance == instance)
+        select_remaining_keyboard(instance);
 
-            /* Clear local keyboard state so unplugging doesn't leave keys stuck */
-            memset(&global_state.local_kbd_states, 0, sizeof(global_state.local_kbd_states));
-            break;
+    disconnect_mouse(&global_state, instance);
 
-        case HID_ITF_PROTOCOL_MOUSE:
-            global_state.mouse_connected = false;
-            break;
-    }
-
-    /* Also clear the interface structure, otherwise plugging something else later
-       might be a fun (and confusing) experience */
-    memset(iface, 0, sizeof(hid_interface_t));
+    memset(iface, 0, sizeof(*iface));
+    global_state.mouse_connected = any_mouse_connected();
 }
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
+        return;
+
+    /* Do not record a mouse descriptor for an interface we won't poll. */
+    if (global_state.config.enforce_ports &&
+        ((itf_protocol == HID_ITF_PROTOCOL_KEYBOARD && BOARD_ROLE == OUTPUT_B) ||
+         (itf_protocol == HID_ITF_PROTOCOL_MOUSE && BOARD_ROLE == OUTPUT_A)))
         return;
 
     /* Get interface information */
@@ -210,9 +251,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
 
     switch (itf_protocol) {
         case HID_ITF_PROTOCOL_KEYBOARD:
-            if (global_state.config.enforce_ports && BOARD_ROLE == OUTPUT_B)
-                return;
-
             if (global_state.config.force_kbd_boot_protocol)
                 tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_BOOT);
 
@@ -223,9 +261,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
             break;
 
         case HID_ITF_PROTOCOL_MOUSE:
-            if (global_state.config.enforce_ports && BOARD_ROLE == OUTPUT_A)
-                return;
-
             if (global_state.config.force_mouse_boot_mode) {
                 /* User requested boot mode - simpler protocol for compatibility.
                    Note: many mice still send wheel data even in boot mode. */
@@ -237,7 +272,8 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
                     tuh_hid_set_protocol(dev_addr, instance, HID_PROTOCOL_REPORT);
                 }
             }
-            global_state.mouse_connected = true;
+            /* Boot mice need not expose a parseable button descriptor. */
+            iface->mouse.is_found = true;
             break;
 
         case HID_ITF_PROTOCOL_NONE:
@@ -269,32 +305,10 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
 
-    /* Calculate a device index that distinguishes between different devices
-       while staying within the bounds of MAX_DEVICES.
-
-       Device index assignment:
-       - 0: Primary keyboard (the one set in tuh_hid_mount_cb)
-       - 1: Mouse devices
-       - MAX_DEVICES-2: Secondary keyboards (e.g., wireless keyboard through unified dongle)
-       - (dev_addr-1) % (MAX_DEVICES-1): Other devices
-
-       Note: Slot MAX_DEVICES-1 is reserved for the remote device (used in handle_keyboard_uart_msg) */
-    uint8_t device_idx;
-
-    if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
-        if (dev_addr == global_state.kbd_dev_addr && instance == global_state.kbd_instance) {
-            /* Primary keyboard */
-            device_idx = 0;
-        } else {
-            /* Secondary keyboard (e.g., wireless keyboard through unified dongle) */
-            device_idx = (MAX_DEVICES - 2);
-        }
-    } else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-        /* Mouse devices */
-        device_idx = 1;
-    } else {
-        /* Other devices */
-        device_idx = (dev_addr - 1) % (MAX_DEVICES - 1);
+    /* An empty transfer has no report ID or payload. Keep polling. */
+    if (!len) {
+        tuh_hid_receive_report(dev_addr, instance);
+        return;
     }
 
     /* Boot protocol reports omit descriptor report IDs. */
@@ -307,13 +321,13 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
         process_report_f receiver = report_receivers[iface->report_handler[report_id]];
 
         if (receiver != NULL)
-            receiver((uint8_t *)report, len, device_idx, iface);
+            receiver((uint8_t *)report, len, instance, iface);
     }
     else if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
-        process_keyboard_report((uint8_t *)report, len, device_idx, iface);
+        process_keyboard_report((uint8_t *)report, len, instance, iface);
     }
     else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
-        process_mouse_report((uint8_t *)report, len, device_idx, iface);
+        process_mouse_report((uint8_t *)report, len, instance, iface);
     }
 
     /* Continue requesting reports */

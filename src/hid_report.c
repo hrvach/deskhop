@@ -11,43 +11,25 @@
 #include "hid_report.h"
 #include "main.h"
 
-/* Given a value struct with size and offset in bits, find and return a value from the HID report */
-int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
-    /* Calculate the bit offset within the byte */
-    uint16_t offset_in_bits = val->offset % 8;
+/* Offsets exclude the report ID. An incomplete field is not a value of zero. */
+bool get_report_value(const uint8_t *report, int len, const report_val_t *val, int32_t *dst) {
+    if (!val->size || val->size > 32 || val->offset + val->size > len * 8)
+        return false;
 
-    /* Calculate the remaining bits in the first byte */
-    uint16_t remaining_bits = 8 - offset_in_bits;
+    uint16_t byte_offset = val->offset / 8;
+    uint16_t bit_offset = val->offset % 8;
+    uint32_t result = report[byte_offset] >> bit_offset;
+    for (uint16_t shift = 8 - bit_offset; shift < val->size; shift += 8)
+        result |= (uint32_t)report[++byte_offset] << shift;
 
-    /* Calculate the byte offset in the array */
-    uint16_t byte_offset = val->offset >> 3;
+    /* Right-shifting an all-ones mask also works for a 32-bit field. */
+    uint32_t mask = UINT32_MAX >> (32 - val->size);
+    result &= mask;
+    if (val->usage_page != HID_USAGE_PAGE_BUTTON && (result & (1u << (val->size - 1))))
+        result |= ~mask; // Sign-extend movement, but not button bitmaps.
 
-    if (byte_offset >= len)
-        return 0;
-
-    /* Create a mask for the specified number of bits */
-    uint32_t mask = (1u << val->size) - 1;
-
-    /* Initialize the result value with the bits from the first byte */
-    int32_t result = report[byte_offset] >> offset_in_bits;
-
-    /* Move to the next byte and continue fetching bits until the desired length is reached */
-    while (val->size > remaining_bits && byte_offset + 1 < len) {
-        result |= report[++byte_offset] << remaining_bits;
-        remaining_bits += 8;
-    }
-
-    /* Apply the mask to retain only the desired number of bits */
-    result = result & mask;
-
-    /* Special case if our result is negative.
-       Check if the most significant bit of 'val' is set */
-    if (result & ((mask >> 1) + 1)) {
-        /* If it is set, sign-extend 'val' by filling the higher bits with 1s */
-        result |= (0xFFFFFFFFU << val->size);
-    }
-
-    return result;
+    *dst = (int32_t)result;
+    return true;
 }
 
 /* After processing the descriptor, assign the values so we can later use them to interpret reports */
@@ -187,9 +169,6 @@ void handle_buttons(report_val_t *src, report_val_t *dst, hid_interface_t *iface
     }
 
     iface->mouse.buttons = *src;
-
-    /* We found a mouse on this interface. */
-    iface->mouse.is_found = true;
 }
 
 void _store(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
@@ -294,6 +273,9 @@ void extract_data(hid_interface_t *iface, report_val_t *val) {
 
             hay->handler(val, hay->dst, iface);
 
+            /* Some interfaces expose mouse motion without a button field. */
+            if (hay->receiver_id == REPORT_RECEIVER_MOUSE && val->item_type == DATA && val->size)
+                iface->mouse.is_found = true;
             iface->report_handler[val->report_id] = hay->receiver_id;
         }
     }

@@ -157,7 +157,7 @@ hotkey_combo_t *check_all_hotkeys(hid_keyboard_report_t *report, device_t *state
 /* Update the keyboard state for a specific device */
 void update_kbd_state(device_t *state, hid_keyboard_report_t *report, uint8_t device_idx) {
     /* Ensure device_idx is within bounds */
-    if (device_idx >= MAX_DEVICES)
+    if (device_idx >= MAX_INTERFACES)
         return;
 
     /* Update the keyboard state for this device */
@@ -225,38 +225,126 @@ static bool send_keyboard_report(hid_keyboard_report_t *report) {
     return tud_hid_keyboard_report(REPORT_ID_KEYBOARD, report->modifier, report->keycode);
 }
 
+/* A full FIFO must not leave the last key state stuck. Append a pending
+   snapshot before accepting newer input; never wait for space on USB. */
+static bool enqueue_keyboard(device_t *state, const hid_keyboard_report_t *report) {
+    critical_section_enter_blocking(&state->input_lock);
+    if (state->keyboard_overflow && queue_try_add(&state->kbd_queue, &state->pending_keyboard))
+        state->keyboard_overflow = false;
+
+    bool connected = state->tud_connected;
+    if (report && connected && (state->keyboard_overflow || !queue_try_add(&state->kbd_queue, report))) {
+        state->pending_keyboard = *report;
+        state->keyboard_overflow = true;
+    }
+    critical_section_exit(&state->input_lock);
+    return connected;
+}
+
+static bool keyboard_has_input(const hid_keyboard_report_t *report) {
+    if (report->modifier)
+        return true;
+
+    for (size_t i = 0; i < sizeof(report->keycode); i++) {
+        if (report->keycode[i])
+            return true;
+    }
+
+    return false;
+}
+
+/* Remove the peer's contribution without forwarding local keys to the wrong
+   host or counting a release as activity. Shared keys may not change at all. */
+void release_remote_keys(device_t *state) {
+    if (!keyboard_has_input(&state->remote_kbd_state))
+        return;
+
+    hid_keyboard_report_t before, remaining = {0};
+    combine_kbd_states(state, &before);
+    state->remote_kbd_state = (hid_keyboard_report_t){0};
+    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+        combine_kbd_states(state, &remaining);
+    if (memcmp(&before, &remaining, sizeof(remaining)) != 0)
+        enqueue_keyboard(state, &remaining);
+}
+
+/* Only the USB device core accesses the last submitted or deferred report. */
+static hid_keyboard_report_t last_keyboard_report;
+static bool release_pending;
+
+/* Coalesce a partial release and its repeats. Any new press still wakes
+   the host, even when another key is released in the same report. */
+static bool can_defer_keyboard_report(const hid_keyboard_report_t *report) {
+    const hid_keyboard_report_t *last = &last_keyboard_report;
+    if (!keyboard_has_input(report))
+        return true;
+    if (report->modifier & ~last->modifier)
+        return false;
+
+    bool released = report->modifier != last->modifier;
+    for (size_t i = 0; i < KEYS_IN_USB_REPORT; ++i) {
+        if (report->keycode[i] && !key_in_report(report->keycode[i], last))
+            return false;
+        if (last->keycode[i] && !key_in_report(last->keycode[i], report))
+            released = true;
+    }
+    return released || release_pending;
+}
+
+void reset_kbd_queue(device_t *state) {
+    hid_keyboard_report_t report;
+    last_keyboard_report = (hid_keyboard_report_t){0};
+    release_pending = false;
+    while (queue_try_remove(&state->kbd_queue, &report)) {}
+}
+
 void process_kbd_queue_task(device_t *state) {
     hid_keyboard_report_t report;
 
-    /* If we're not connected, we have nowhere to send reports to. */
-    if (!state->tud_connected)
+    if (!state->tud_connected) {
+        release_pending = false;
+        return;
+    }
+
+    enqueue_keyboard(state, NULL);
+
+    /* After resume, deliver the deferred release before any newer input. */
+    bool suspended = tud_suspended();
+    if (release_pending && !suspended) {
+        report = last_keyboard_report;
+    } else if (!queue_try_peek(&state->kbd_queue, &report)) {
+        return;
+    }
+
+    if (suspended) {
+        /* An idle second keyboard can repeat the keys held on the first.
+           Drop that duplicate without scheduling another report on resume. */
+        if (memcmp(&report, &last_keyboard_report, sizeof(report)) == 0 && keyboard_has_input(&report)) {
+            queue_try_remove(&state->kbd_queue, &report);
+        } else if (!can_defer_keyboard_report(&report)) {
+            tud_remote_wakeup();
+        } else if (queue_try_remove(&state->kbd_queue, &report)) {
+            last_keyboard_report = report;
+            last_keyboard_report.reserved = 0;
+            release_pending = true;
+        }
+        return;
+    }
+
+    if (!tud_hid_n_ready(ITF_NUM_HID) || !send_keyboard_report(&report))
         return;
 
-    /* Peek first, if there is anything there... */
-    if (!queue_try_peek(&state->kbd_queue, &report))
-        return;
-
-    /* If we are suspended, let's wake the host up */
-    if (tud_suspended())
-        tud_remote_wakeup();
-
-    /* If it's not ok to send yet, we'll try on the next pass */
-    if (!tud_hid_n_ready(ITF_NUM_HID))
-        return;
-
-    bool succeeded = send_keyboard_report(&report);
-
-    /* ... then we can remove it from the queue. Race conditions shouldn't happen [tm] */
-    if (succeeded)
+    last_keyboard_report = report;
+    if (release_pending)
+        release_pending = false;
+    else
         queue_try_remove(&state->kbd_queue, &report);
 }
 
 void queue_kbd_report(hid_keyboard_report_t *report, device_t *state) {
-    /* It wouldn't be fun to queue up a bunch of messages and then dump them all on host */
-    if (!state->tud_connected)
-        return;
-
-    queue_try_add(&state->kbd_queue, report);
+    /* Periodic all-keys-up reports are not user activity. */
+    if (enqueue_keyboard(state, report) && keyboard_has_input(report))
+        state->last_activity[BOARD_ROLE] = time_us_64();
 }
 
 /* If keys need to go locally, queue packet to kbd queue, else send them through UART */
@@ -268,11 +356,23 @@ void send_key(hid_keyboard_report_t *report, device_t *state) {
     if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         /* Queue the combined report */
         queue_kbd_report(&combined_report, state);
-        state->last_activity[BOARD_ROLE] = time_us_64();
     } else {
         /* Send the combined report to ensure all keys are included */
         queue_packet((uint8_t *)&combined_report, KEYBOARD_REPORT_MSG, KBD_REPORT_LENGTH);
     }
+}
+
+/* Release only this interface's keys and keep the other keyboards held. */
+void release_keyboard(device_t *state, uint8_t instance) {
+    if (instance >= MAX_INTERFACES)
+        return;
+
+    hid_keyboard_report_t *report = &state->local_kbd_states[instance];
+    if (!keyboard_has_input(report))
+        return;
+
+    memset(report, 0, sizeof(*report));
+    send_key(report, state);
 }
 
 /* Decide if consumer control reports go local or to the other board */
@@ -313,9 +413,6 @@ void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
 
     extract_kbd_data(raw_report, length, itf, iface, &new_report);
 
-    /* Update the keyboard state for this device */
-    update_kbd_state(state, &new_report, itf);
-
     /* Check if any hotkey was pressed */
     hotkey = check_all_hotkeys(&new_report, state);
 
@@ -333,7 +430,9 @@ void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
             return;
     }
 
-    /* This method will decide if the key gets queued locally or sent through UART */
+    /* Only cache reports visible to the host. A later merge or GET_REPORT
+       must not expose a hotkey consumed by DeskHop. */
+    update_kbd_state(state, &new_report, itf);
     send_key(&new_report, state);
 }
 

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <pico/critical_section.h>
 #include "flash.h"
 #include "packet.h"
 #include "screen.h"
@@ -105,19 +106,32 @@ typedef struct {
     uint8_t active_output;               // Currently selected output (0 = A, 1 = B)
     uint8_t board_role;                  // Which board are we running on? (0 = A, 1 = B, etc.)
 
-    hid_keyboard_report_t local_kbd_states[MAX_DEVICES]; // Store keyboard states
+    hid_keyboard_report_t local_kbd_states[MAX_INTERFACES]; // One state per TinyUSB HID instance
     hid_keyboard_report_t remote_kbd_state;              // Store combined remote keyboard state
     uint8_t max_kbd_idx;                                 // Store largest kbd_idx seen
 
     int16_t pointer_x; // Store and update the location of our mouse pointer
     int16_t pointer_y;
-    int16_t mouse_buttons; // Store and update the state of mouse buttons
+    int16_t last_absolute_x; // Last absolute position queued by the input core
+    int16_t last_absolute_y;
+    int16_t mouse_buttons; // Combined button state exposed by the API
+    uint8_t physical_buttons[MAX_INTERFACES]; // Raw buttons per local TinyUSB instance
+    uint8_t held_at_switch[MAX_INTERFACES]; // Ignore until physically released
+    uint8_t remote_buttons[2]; // Received from the peer, indexed by HID mode
+    uint8_t output_buttons[2]; // Last buttons queued for each HID mode
 
     config_t config;       // Device configuration, loaded from flash or defaults used
     queue_t hid_queue_out; // Queue that stores outgoing hid messages
     queue_t kbd_queue;     // Queue that stores keyboard reports
     queue_t mouse_queue;   // Queue that stores mouse reports
     queue_t uart_tx_queue; // Queue that stores outgoing packets
+
+    /* Bounded spillover for the latest state of each HID interface. */
+    critical_section_t input_lock;
+    hid_keyboard_report_t pending_keyboard;
+    bool keyboard_overflow;
+    mouse_report_t pending_mouse[2];
+    uint8_t mouse_overflow;
 
     hid_interface_t iface[MAX_DEVICES][MAX_INTERFACES]; // Store info about HID interfaces
     uart_packet_t in_packet;

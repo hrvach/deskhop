@@ -21,8 +21,7 @@ void output_toggle_hotkey_handler(device_t *state, hid_keyboard_report_t *report
     if (state->switch_lock)
         return;
 
-    state->active_output ^= 1;
-    set_active_output(state, state->active_output);
+    set_active_output(state, state->active_output ^ 1);
 };
 
 void _get_border_position(device_t *state, border_size_t *border) {
@@ -70,6 +69,7 @@ void switchlock_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
 /* This key combo toggles gaming mode */
 void toggle_gaming_mode_handler(device_t *state, hid_keyboard_report_t *report) {
     state->gaming_mode ^= 1;
+    release_inactive_mouse_mode(state);
     send_value(state->gaming_mode, GAMING_MODE_MSG);
 };
 
@@ -172,26 +172,53 @@ void handle_keyboard_uart_msg(uart_packet_t *packet, device_t *state) {
 
     /* Queue the combined report */
     queue_kbd_report(&combined_report, state);
-    state->last_activity[BOARD_ROLE] = time_us_64();
 }
 
 /* Function handles received mouse moves from the other board */
 void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
-    mouse_report_t *mouse_report = (mouse_report_t *)packet->data;
-    queue_mouse_report(mouse_report, state);
+    /* A report already in flight must not re-press buttons on the old host. */
+    if (!CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+        return;
 
-    state->pointer_x       = mouse_report->x;
-    state->pointer_y       = mouse_report->y;
-    state->mouse_buttons   = mouse_report->buttons;
+    mouse_report_t report;
+    memcpy(&report, packet->data, sizeof(report));
+    if (report.mode != ABSOLUTE && report.mode != RELATIVE)
+        return;
 
-    state->last_activity[BOARD_ROLE] = time_us_64();
+    if (report.mode == ABSOLUTE) {
+        state->pointer_x = report.x;
+        state->pointer_y = report.y;
+    }
+    state->remote_buttons[report.mode] = report.buttons;
+    report.buttons = combined_mouse_buttons(state, report.mode);
+    output_mouse_report(&report, state);
+}
+
+/* The old output must receive the button release, even for a remote hotkey. */
+static void change_output(device_t *state, uint8_t new_output) {
+    if (state->active_output == new_output)
+        return;
+
+    /* Mask each local source independently, even if its last report was idle. */
+    memcpy(state->held_at_switch, state->physical_buttons, sizeof(state->held_at_switch));
+    release_mouse_buttons(state);
+
+    state->active_output = new_output;
 }
 
 /* Function handles request to switch output  */
 void handle_output_select_msg(uart_packet_t *packet, device_t *state) {
-    state->active_output = packet->data[0];
-    if (state->tud_connected)
+    if (state->active_output == packet->data[0]) {
+        /* The peer also announces the current output at startup. Only its
+           input is stale; keep local keys and drags on the same host. */
+        if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+            release_remote_mouse_buttons(state);
+        release_remote_keys(state);
+    } else {
+        change_output(state, packet->data[0]);
+        /* An actual switch must clear cached keys even while offline. */
         release_all_keys(state);
+    }
 
     restore_leds(state);
 }
@@ -282,6 +309,7 @@ void handle_proxy_msg(uart_packet_t *packet, device_t *state) {
 /* Process relative mouse command */
 void handle_toggle_gaming_msg(uart_packet_t *packet, device_t *state) {
     state->gaming_mode = packet->data[0];
+    release_inactive_mouse_mode(state);
 }
 
 /* Process api communication messages */
@@ -397,7 +425,7 @@ void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
 
 /* Update output variable, set LED on/off and notify the other board so they are in sync. */
 void set_active_output(device_t *state, uint8_t new_output) {
-    state->active_output = new_output;
+    change_output(state, new_output);
     restore_leds(state);
     send_value(new_output, OUTPUT_SELECT_MSG);
 

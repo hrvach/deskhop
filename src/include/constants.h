@@ -35,6 +35,9 @@
 #define RELATIVE 1
 #define TOUCH 2
 
+/* Local queue flag only; never sent over USB or UART. */
+#define MOUSE_MODE_SCREENSAVER 0x80
+
 /*==============================================================================
  *  Boolean States
  *==============================================================================*/
