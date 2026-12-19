@@ -77,7 +77,7 @@ bool tud_mouse_report(uint8_t mode, uint8_t buttons, int16_t x, int16_t y, int8_
         report_id = REPORT_ID_RELMOUSE;
     }
 
-    return tud_hid_n_report(instance, report_id, &report, sizeof(report));
+    return tud_hid_n_ready(instance) && tud_hid_n_report(instance, report_id, &report, sizeof(report));
 }
 
 

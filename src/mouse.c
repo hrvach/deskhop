@@ -350,6 +350,21 @@ mouse_report_t create_mouse_report(device_t *state, mouse_values_t *values) {
     return mouse_report;
 }
 
+/* Release on the same HID interface without moving the pointer. */
+void release_mouse_buttons(device_t *state) {
+    if (!state->mouse_buttons)
+        return;
+
+    mouse_report_t report = {.mode = state->mouse_mode};
+    if (report.mode == ABSOLUTE) {
+        report.x = state->pointer_x;
+        report.y = state->pointer_y;
+    }
+
+    state->mouse_buttons = 0;
+    output_mouse_report(&report, state);
+}
+
 void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interface_t *iface) {
     mouse_values_t values = {0};
     device_t *state = &global_state;
@@ -372,6 +387,8 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
 
     /* Create the report for the output PC based on the updated values */
     mouse_report_t report = create_mouse_report(state, &values);
+    state->mouse_instance = itf;
+    state->mouse_mode = report.mode;
 
     /* Move the mouse, depending where the output is supposed to go */
     output_mouse_report(&report, state);
@@ -385,43 +402,78 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
  * Mouse Queue Section
  * ==================================================== */
 
-void process_mouse_queue_task(device_t *state) {
-    mouse_report_t report = {0};
+/* USB device core only. Absolute reports carry a position, not a delta. */
+static mouse_report_t last_mouse_report;
+static bool mouse_release_pending;
 
-    /* We need to be connected to the host to send messages */
+void reset_mouse_queue(device_t *state) {
+    mouse_report_t report;
+    /* No absolute position has been sent yet, not even (0, 0). */
+    last_mouse_report = (mouse_report_t){.mode = RELATIVE};
+    mouse_release_pending = false;
+    while (queue_try_remove(&state->mouse_queue, &report)) {}
+}
+
+static bool mouse_report_is_idle(const mouse_report_t *report) {
+    if (report->buttons || report->wheel || report->pan)
+        return false;
+
+    if (report->mode == RELATIVE)
+        return !report->x && !report->y;
+
+    return last_mouse_report.mode == ABSOLUTE &&
+           report->x == last_mouse_report.x && report->y == last_mouse_report.y;
+}
+
+void process_mouse_queue_task(device_t *state) {
+    mouse_report_t report;
+
     if (!state->tud_connected)
         return;
 
-    /* Peek first, if there is anything there... */
-    if (!queue_try_peek(&state->mouse_queue, &report))
-        return;
-
-    /* If we are suspended, let's wake the host up */
-    if (tud_suspended())
-        tud_remote_wakeup();
-
-    /* If it's not ready, we'll try on the next pass */
-    if (!tud_hid_n_ready(ITF_NUM_HID))
-        return;
-
-    /* If the interface is configured as a keyboard in boot protocol, discard mouse data. */
-    if (report.mode == ABSOLUTE && tud_hid_n_get_protocol(ITF_NUM_HID) == HID_PROTOCOL_BOOT) {
-        queue_try_remove(&state->mouse_queue, &report);
+    bool suspended = tud_suspended();
+    if (mouse_release_pending && !suspended) {
+        report = last_mouse_report;
+    } else if (!queue_try_peek(&state->mouse_queue, &report)) {
         return;
     }
 
-    /* Try sending it to the host, if it's successful */
-    bool succeeded
-        = tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan);
+    if (suspended) {
+        if (report.mode & MOUSE_MODE_SCREENSAVER) {
+            queue_try_remove(&state->mouse_queue, &report);
+        } else if (!mouse_report_is_idle(&report)) {
+            tud_remote_wakeup();
+        } else if (queue_try_remove(&state->mouse_queue, &report) &&
+                   last_mouse_report.buttons && last_mouse_report.mode == report.mode) {
+            /* Only the interface that sent the press needs a deferred release. */
+            last_mouse_report = report;
+            mouse_release_pending = true;
+        }
+        return;
+    }
 
-    /* ... then we can remove it from the queue */
-    if (succeeded)
+    report.mode &= ~MOUSE_MODE_SCREENSAVER;
+
+    /* The keyboard interface cannot carry absolute mouse reports in boot mode. */
+    if (report.mode != ABSOLUTE || tud_hid_n_get_protocol(ITF_NUM_HID) != HID_PROTOCOL_BOOT) {
+        if (!tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan))
+            return;
+        last_mouse_report = report;
+    }
+
+    if (mouse_release_pending)
+        mouse_release_pending = false;
+    else
         queue_try_remove(&state->mouse_queue, &report);
 }
 
 void queue_mouse_report(mouse_report_t *report, device_t *state) {
     /* It wouldn't be fun to queue up a bunch of messages and then dump them all on host */
     if (!state->tud_connected)
+        return;
+
+    /* A burst of drag events must leave room for the button release. */
+    if (report->buttons && queue_get_level(&state->mouse_queue) >= MOUSE_QUEUE_LENGTH - 1)
         return;
 
     queue_try_add(&state->mouse_queue, report);

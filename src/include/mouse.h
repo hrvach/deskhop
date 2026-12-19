@@ -24,6 +24,8 @@ void      parse_report_descriptor(hid_interface_t *, uint8_t const *, int);
  *  Mouse Report Handling
  *==============================================================================*/
 void process_mouse_report(uint8_t *, int, uint8_t, hid_interface_t *);
+void release_mouse_buttons(device_t *);
+void reset_mouse_queue(device_t *);
 void queue_mouse_report(mouse_report_t *, device_t *);
 bool tud_mouse_report(uint8_t mode, uint8_t buttons, int16_t x, int16_t y, int8_t wheel, int8_t pan);
 void output_mouse_report(mouse_report_t *, device_t *);
