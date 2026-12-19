@@ -237,9 +237,16 @@ static bool keyboard_has_input(const hid_keyboard_report_t *report) {
     return false;
 }
 
+/* One USB device per Pico. Only the USB device core consumes this queue. */
+static bool release_pending;
+
+void reset_kbd_queue(device_t *state) {
+    hid_keyboard_report_t report;
+    release_pending = false;
+    while (queue_try_remove(&state->kbd_queue, &report)) {}
+}
+
 void process_kbd_queue_task(device_t *state) {
-    /* One USB device per Pico, with this task as the only queue consumer. */
-    static bool release_pending = false;
     hid_keyboard_report_t report;
 
     if (!state->tud_connected) {
