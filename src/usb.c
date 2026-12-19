@@ -138,10 +138,9 @@ void tud_hid_set_report_cb(uint8_t instance,
 /* Invoked when device is mounted */
 void tud_mount_cb(void) {
     /* A new USB session must not replay input from the previous host. */
-    mouse_report_t mouse;
     hid_generic_pkt_t packet;
     reset_kbd_queue(&global_state);
-    while (queue_try_remove(&global_state.mouse_queue, &mouse)) {}
+    reset_mouse_queue(&global_state);
     while (queue_try_remove(&global_state.hid_queue_out, &packet)) {}
 
     global_state.tud_connected = true;

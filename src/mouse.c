@@ -402,39 +402,68 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
  * Mouse Queue Section
  * ==================================================== */
 
-void process_mouse_queue_task(device_t *state) {
-    mouse_report_t report = {0};
+/* USB device core only. Absolute reports carry a position, not a delta. */
+static mouse_report_t last_mouse_report;
+static bool mouse_release_pending;
 
-    /* We need to be connected to the host to send messages */
+void reset_mouse_queue(device_t *state) {
+    mouse_report_t report;
+    /* No absolute position has been sent yet, not even (0, 0). */
+    last_mouse_report = (mouse_report_t){.mode = RELATIVE};
+    mouse_release_pending = false;
+    while (queue_try_remove(&state->mouse_queue, &report)) {}
+}
+
+static bool mouse_report_is_idle(const mouse_report_t *report) {
+    if (report->buttons || report->wheel || report->pan)
+        return false;
+
+    if (report->mode == RELATIVE)
+        return !report->x && !report->y;
+
+    return last_mouse_report.mode == ABSOLUTE &&
+           report->x == last_mouse_report.x && report->y == last_mouse_report.y;
+}
+
+void process_mouse_queue_task(device_t *state) {
+    mouse_report_t report;
+
     if (!state->tud_connected)
         return;
 
-    /* Peek first, if there is anything there... */
-    if (!queue_try_peek(&state->mouse_queue, &report))
+    bool suspended = tud_suspended();
+    if (mouse_release_pending && !suspended) {
+        report = last_mouse_report;
+    } else if (!queue_try_peek(&state->mouse_queue, &report)) {
         return;
+    }
 
-    if (tud_suspended()) {
-        if (report.mode & MOUSE_MODE_SCREENSAVER)
+    if (suspended) {
+        if (report.mode & MOUSE_MODE_SCREENSAVER) {
             queue_try_remove(&state->mouse_queue, &report);
-        else
+        } else if (!mouse_report_is_idle(&report)) {
             tud_remote_wakeup();
+        } else if (queue_try_remove(&state->mouse_queue, &report) &&
+                   last_mouse_report.buttons && last_mouse_report.mode == report.mode) {
+            /* Only the interface that sent the press needs a deferred release. */
+            last_mouse_report = report;
+            mouse_release_pending = true;
+        }
         return;
     }
 
     report.mode &= ~MOUSE_MODE_SCREENSAVER;
 
-    /* If the interface is configured as a keyboard in boot protocol, discard mouse data. */
-    if (report.mode == ABSOLUTE && tud_hid_n_get_protocol(ITF_NUM_HID) == HID_PROTOCOL_BOOT) {
-        queue_try_remove(&state->mouse_queue, &report);
-        return;
+    /* The keyboard interface cannot carry absolute mouse reports in boot mode. */
+    if (report.mode != ABSOLUTE || tud_hid_n_get_protocol(ITF_NUM_HID) != HID_PROTOCOL_BOOT) {
+        if (!tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan))
+            return;
+        last_mouse_report = report;
     }
 
-    /* Try sending it to the host, if it's successful */
-    bool succeeded
-        = tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan);
-
-    /* ... then we can remove it from the queue */
-    if (succeeded)
+    if (mouse_release_pending)
+        mouse_release_pending = false;
+    else
         queue_try_remove(&state->mouse_queue, &report);
 }
 
