@@ -21,8 +21,7 @@ void output_toggle_hotkey_handler(device_t *state, hid_keyboard_report_t *report
     if (state->switch_lock)
         return;
 
-    state->active_output ^= 1;
-    set_active_output(state, state->active_output);
+    set_active_output(state, state->active_output ^ 1);
 };
 
 void _get_border_position(device_t *state, border_size_t *border) {
@@ -188,9 +187,20 @@ void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
     state->last_activity[BOARD_ROLE] = time_us_64();
 }
 
+/* The old output must receive the button release, even for a remote hotkey. */
+static void change_output(device_t *state, uint8_t new_output) {
+    if (state->active_output == new_output)
+        return;
+
+    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+        release_mouse_buttons(state);
+
+    state->active_output = new_output;
+}
+
 /* Function handles request to switch output  */
 void handle_output_select_msg(uart_packet_t *packet, device_t *state) {
-    state->active_output = packet->data[0];
+    change_output(state, packet->data[0]);
     if (state->tud_connected)
         release_all_keys(state);
 
@@ -398,7 +408,7 @@ void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
 
 /* Update output variable, set LED on/off and notify the other board so they are in sync. */
 void set_active_output(device_t *state, uint8_t new_output) {
-    state->active_output = new_output;
+    change_output(state, new_output);
     restore_leds(state);
     send_value(new_output, OUTPUT_SELECT_MSG);
 
