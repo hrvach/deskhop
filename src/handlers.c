@@ -182,6 +182,8 @@ void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
     state->pointer_x       = mouse_report->x;
     state->pointer_y       = mouse_report->y;
     state->mouse_buttons   = mouse_report->buttons;
+    state->mouse_instance  = MAX_INTERFACES;
+    state->mouse_mode      = mouse_report->mode;
 
     state->last_activity[BOARD_ROLE] = time_us_64();
 }

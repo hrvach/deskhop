@@ -350,6 +350,21 @@ mouse_report_t create_mouse_report(device_t *state, mouse_values_t *values) {
     return mouse_report;
 }
 
+/* Release on the same HID interface without moving the pointer. */
+void release_mouse_buttons(device_t *state) {
+    if (!state->mouse_buttons)
+        return;
+
+    mouse_report_t report = {.mode = state->mouse_mode};
+    if (report.mode == ABSOLUTE) {
+        report.x = state->pointer_x;
+        report.y = state->pointer_y;
+    }
+
+    state->mouse_buttons = 0;
+    output_mouse_report(&report, state);
+}
+
 void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interface_t *iface) {
     mouse_values_t values = {0};
     device_t *state = &global_state;
@@ -372,6 +387,8 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
 
     /* Create the report for the output PC based on the updated values */
     mouse_report_t report = create_mouse_report(state, &values);
+    state->mouse_instance = itf;
+    state->mouse_mode = report.mode;
 
     /* Move the mouse, depending where the output is supposed to go */
     output_mouse_report(&report, state);

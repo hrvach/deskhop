@@ -112,6 +112,8 @@ typedef struct {
     int16_t pointer_x; // Store and update the location of our mouse pointer
     int16_t pointer_y;
     int16_t mouse_buttons; // Store and update the state of mouse buttons
+    uint8_t mouse_instance; // Source of the current buttons, MAX_INTERFACES for UART
+    uint8_t mouse_mode;     // HID mode used for the last mouse input
 
     config_t config;       // Device configuration, loaded from flash or defaults used
     queue_t hid_queue_out; // Queue that stores outgoing hid messages
