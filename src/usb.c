@@ -299,6 +299,12 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
 
+    /* An empty transfer has no report ID or payload. Keep polling. */
+    if (!len) {
+        tuh_hid_receive_report(dev_addr, instance);
+        return;
+    }
+
     /* Boot protocol reports omit descriptor report IDs. */
     bool report_has_id = iface->uses_report_id && iface->protocol != HID_PROTOCOL_BOOT;
 
