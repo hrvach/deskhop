@@ -131,8 +131,10 @@ void screensaver_task(device_t *state) {
             return;
     }
 
-    /* Move mouse pointer */
-    queue_mouse_report(report, state);
+    /* The host may suspend before the USB task processes this movement. */
+    mouse_report_t movement = *report;
+    movement.mode |= MOUSE_MODE_SCREENSAVER;
+    queue_mouse_report(&movement, state);
 
     /* Update timer of the last pointer move */
     last_pointer_move = time_us_32();

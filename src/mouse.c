@@ -413,11 +413,15 @@ void process_mouse_queue_task(device_t *state) {
     if (!queue_try_peek(&state->mouse_queue, &report))
         return;
 
-    /* If we are suspended, let's wake the host up */
     if (tud_suspended()) {
-        tud_remote_wakeup();
+        if (report.mode & MOUSE_MODE_SCREENSAVER)
+            queue_try_remove(&state->mouse_queue, &report);
+        else
+            tud_remote_wakeup();
         return;
     }
+
+    report.mode &= ~MOUSE_MODE_SCREENSAVER;
 
     /* If the interface is configured as a keyboard in boot protocol, discard mouse data. */
     if (report.mode == ABSOLUTE && tud_hid_n_get_protocol(ITF_NUM_HID) == HID_PROTOCOL_BOOT) {
