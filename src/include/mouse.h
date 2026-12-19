@@ -27,6 +27,7 @@ void process_mouse_report(uint8_t *, int, uint8_t, hid_interface_t *);
 uint8_t combined_mouse_buttons(const device_t *, uint8_t mode);
 void release_inactive_mouse_mode(device_t *);
 void disconnect_mouse(device_t *, uint8_t instance);
+void release_remote_mouse_buttons(device_t *);
 void release_mouse_buttons(device_t *);
 void reset_mouse_queue(device_t *);
 void queue_mouse_report(mouse_report_t *, device_t *);

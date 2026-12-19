@@ -48,6 +48,7 @@ void     reset_kbd_queue(device_t *);
 void     queue_kbd_report(hid_keyboard_report_t *, device_t *);
 void     queue_system_packet(uint8_t *, device_t *);
 void     release_all_keys(device_t *);
+void     release_remote_keys(device_t *);
 void     release_keyboard(device_t *, uint8_t);
 void     send_consumer_control(uint8_t *, device_t *);
 void     send_key(hid_keyboard_report_t *, device_t *);

@@ -417,6 +417,16 @@ void disconnect_mouse(device_t *state, uint8_t instance) {
     send_button_change(state, mode, combined_mouse_buttons(state, mode));
 }
 
+void release_remote_mouse_buttons(device_t *state) {
+    for (uint8_t mode = ABSOLUTE; mode <= RELATIVE; ++mode) {
+        if (!state->remote_buttons[mode])
+            continue;
+
+        state->remote_buttons[mode] = 0;
+        send_button_change(state, mode, combined_mouse_buttons(state, mode));
+    }
+}
+
 /* On an output switch only the old host needs a release, never the peer. */
 void release_mouse_buttons(device_t *state) {
     memset(state->remote_buttons, 0, sizeof(state->remote_buttons));

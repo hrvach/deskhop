@@ -208,9 +208,17 @@ static void change_output(device_t *state, uint8_t new_output) {
 
 /* Function handles request to switch output  */
 void handle_output_select_msg(uart_packet_t *packet, device_t *state) {
-    change_output(state, packet->data[0]);
-    if (state->tud_connected)
+    if (state->active_output == packet->data[0]) {
+        /* The peer also announces the current output at startup. Only its
+           input is stale; keep local keys and drags on the same host. */
+        if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+            release_remote_mouse_buttons(state);
+        release_remote_keys(state);
+    } else {
+        change_output(state, packet->data[0]);
+        /* An actual switch must clear cached keys even while offline. */
         release_all_keys(state);
+    }
 
     restore_leds(state);
 }
