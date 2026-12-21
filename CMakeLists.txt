@@ -28,6 +28,7 @@ set(PICO_COPY_TO_RAM 1)
 
 ## Compiler Flags
 set(CMAKE_C_FLAGS "-Ofast -Wall -mcpu=cortex-m0plus -mtune=cortex-m0plus -fstack-usage")
+add_compile_definitions(PICO_STACK_SIZE=0x1000 PICO_CORE1_STACK_SIZE=0x1000)
 
 ## Initialize Pico SDK
 pico_sdk_init()

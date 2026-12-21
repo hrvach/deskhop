@@ -35,73 +35,137 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
     return true;
 }
 
+_Static_assert(sizeof(uf2_t) == BLOCK_SIZE, "uf2_t must match 512-byte MSC block size");
+
+static inline uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
 /* Return the requested data, or -1 if out-of-bounds */
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
-    const uint8_t *addr = &ADDR_DISK_IMAGE[lba * BLOCK_SIZE + offset];
+    (void)lun;
 
-    if (lba >= NUMBER_OF_BLOCKS)
+    if (lba >= NUMBER_OF_BLOCKS || offset >= BLOCK_SIZE || buffer == NULL)
         return -1;
 
-    /* We lie about the image size - actually it's 64 kB, not 512 kB, so if we're out of bounds, return zeros */
-    else if (lba >= ACTUAL_NUMBER_OF_BLOCKS)
-        memset(buffer, 0x00, bufsize);
+    if (bufsize == 0)
+        return 0;
 
-    else
+    if (bufsize > BLOCK_SIZE - offset)
+        bufsize = BLOCK_SIZE - offset;
+
+    /* We lie about the image size - actually it's 64 kB, not 512 kB, so if we're out of bounds, return zeros */
+    if (lba >= ACTUAL_NUMBER_OF_BLOCKS) {
+        memset(buffer, 0x00, bufsize);
+    } else {
+        const uint8_t *addr = &ADDR_DISK_IMAGE[lba * BLOCK_SIZE + offset];
         memcpy(buffer, addr, bufsize);
+    }
 
     return (int32_t)bufsize;
 }
 
 /* We're writable, so return true */
 bool tud_msc_is_writable_cb(uint8_t lun) {
+    (void)lun;
     return true;
 }
 
 /* Simple firmware write routine, we get 512-byte uf2 blocks with 256 byte payload */
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize) {
-    uf2_t *uf2 = (uf2_t *)&buffer[0];
-    bool is_final_block = (uf2->blockNo == STAGING_PAGES_CNT - 1);
-    uint32_t flash_addr = (uint32_t)ADDR_FW_RUNNING + uf2->blockNo * FLASH_PAGE_SIZE - XIP_BASE;
+    (void)lun;
 
-    if (lba >= NUMBER_OF_BLOCKS)
+    if (lba >= NUMBER_OF_BLOCKS || offset != 0 || buffer == NULL)
         return -1;
 
     /* Do not parse a partial MSC write as a UF2 block. */
     if (bufsize < sizeof(uf2_t))
         return -1;
 
-    /* If we're not detecting UF2 magic constants, we have nothing to do... */
-    if (uf2->magicStart0 != UF2_MAGIC_START0 || uf2->magicStart1 != UF2_MAGIC_START1 || uf2->magicEnd != UF2_MAGIC_END)
+    /* Read UF2 magic safely before any other UF2 field dereference. */
+    uint32_t magic_start0 = read_le32(&buffer[0]);
+    uint32_t magic_start1 = read_le32(&buffer[4]);
+    uint32_t magic_end    = read_le32(&buffer[508]);
+
+    /* If we're not detecting UF2 magic constants, allow normal FAT writes. */
+    if (magic_start0 != UF2_MAGIC_START0 || magic_start1 != UF2_MAGIC_START1 || magic_end != UF2_MAGIC_END)
         return (int32_t)bufsize;
 
-    /* Reject malformed blocks before they can write outside the staging slot. */
-    if (uf2->payloadSize != FLASH_PAGE_SIZE || uf2->blockNo >= STAGING_PAGES_CNT)
+    /* Compile-time kill-switch: refuse UF2 firmware writes over legacy MSC. */
+    if (DISABLE_FW_UPGRADE)
         return -1;
 
-    if (uf2->blockNo == 0) {
-        global_state.fw.checksum = 0xffffffff;
+    /* Refuse UF2 firmware writes once a watchdog reboot has been requested. */
+    if (is_reboot_requested(&global_state))
+        return -1;
 
-        /* Make sure nobody else touches the flash during this operation, otherwise we get empty pages */
-        global_state.fw.upgrade_in_progress = true;
+    uint32_t payload_size = read_le32(&buffer[16]);
+    uint32_t block_no     = read_le32(&buffer[20]);
+    uint32_t num_blocks   = read_le32(&buffer[24]);
+
+    /* Reject malformed blocks before they can write outside the running firmware slot. */
+    if (payload_size != FLASH_PAGE_SIZE || num_blocks != STAGING_PAGES_CNT || block_no >= STAGING_PAGES_CNT)
+        return -1;
+
+    if (block_no == 0) {
+        uint32_t irq = global_state.fw_lock ? spin_lock_blocking(global_state.fw_lock) : 0;
+        if (__atomic_load_n(&global_state.fw.upgrade_in_progress, __ATOMIC_ACQUIRE) ||
+            is_reboot_requested(&global_state)) {
+            if (global_state.fw_lock)
+                spin_unlock(global_state.fw_lock, irq);
+            return -1;
+        }
+        /* Mark MSC upgrade active (separate from Core 1's UART upgrade_in_progress flag) */
+        __atomic_store_n(&global_state.fw.msc_in_progress, true, __ATOMIC_RELEASE);
+        if (global_state.fw_lock)
+            spin_unlock(global_state.fw_lock, irq);
+
+        global_state.fw.msc_checksum      = 0xffffffffu;
+        global_state.fw.msc_next_block    = 0;
+        global_state.fw.msc_last_write_us = time_us_64();
+    } else {
+        /* Require sequential UF2 blocks; out-of-order writes would hit unerased pages and fail CRC. */
+        if (!__atomic_load_n(&global_state.fw.msc_in_progress, __ATOMIC_ACQUIRE) ||
+            block_no != global_state.fw.msc_next_block) {
+            return -1;
+        }
     }
+
+    uint32_t flash_addr = ((uint32_t)(uintptr_t)ADDR_FW_RUNNING - XIP_BASE) + block_no * FLASH_PAGE_SIZE;
+    bool is_final_block = (block_no == STAGING_PAGES_CNT - 1u);
 
     /* Update checksum continuously as blocks are being received */
     const uint32_t last_block_with_checksum = (STAGING_IMAGE_SIZE - FLASH_SECTOR_SIZE) / FLASH_PAGE_SIZE;
-    for (int i=0; i<FLASH_PAGE_SIZE && uf2->blockNo < last_block_with_checksum; i++)
-        global_state.fw.checksum = crc32_iter(global_state.fw.checksum, buffer[32 + i]);
+    if (block_no < last_block_with_checksum) {
+        for (uint32_t i = 0; i < FLASH_PAGE_SIZE; i++)
+            global_state.fw.msc_checksum = crc32_iter(global_state.fw.msc_checksum, buffer[32 + i]);
+    }
 
     write_flash_page(flash_addr, &buffer[32]);
+    global_state.fw.msc_flash_written = true;
+    global_state.fw.msc_next_block    = block_no + 1u;
+    global_state.fw.msc_last_write_us = time_us_64();
 
     if (is_final_block) {
-        global_state.fw.checksum = ~global_state.fw.checksum;
+        global_state.fw.msc_checksum = ~global_state.fw.msc_checksum;
 
         /* If checksums don't match, overwrite first sector and rely on ROM bootloader for recovery */
-        if (global_state.fw.checksum != calculate_firmware_crc32()) {
-            flash_range_erase((uint32_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
-            reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
-        }
-        else {
-            global_state.reboot_requested = true;
+        if (global_state.fw.msc_checksum != calculate_firmware_crc32()) {
+            fw_abort_to_bootsel();
+        } else {
+            uint32_t irq = global_state.fw_lock ? spin_lock_blocking(global_state.fw_lock) : 0;
+            /* Set reboot_requested BEFORE clearing msc_in_progress so Core 1 cannot
+               start a UART pull or flash write during the 500 ms watchdog countdown. */
+            set_reboot_requested(&global_state);
+            __atomic_store_n(&global_state.fw.msc_in_progress, false, __ATOMIC_RELEASE);
+            if (global_state.fw_lock)
+                spin_unlock(global_state.fw_lock, irq);
+
+            global_state.fw.msc_flash_written = false;
+            global_state.fw.msc_next_block    = 0;
         }
     }
 
@@ -109,7 +173,28 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *
     toggle_led();
     watchdog_update();
 
-    return (int32_t)bufsize;
+    return (int32_t)sizeof(uf2_t);
+}
+
+void msc_upgrade_timeout_check(device_t *state) {
+    if (!__atomic_load_n(&state->fw.msc_in_progress, __ATOMIC_ACQUIRE))
+        return;
+
+    uint64_t now = time_us_64();
+    if (now < state->fw.msc_last_write_us || (now - state->fw.msc_last_write_us) < FW_MSC_TIMEOUT_US)
+        return;
+
+    if (!state->fw.msc_flash_written) {
+        uint32_t irq = state->fw_lock ? spin_lock_blocking(state->fw_lock) : 0;
+        __atomic_store_n(&state->fw.msc_in_progress, false, __ATOMIC_RELEASE);
+        if (state->fw_lock)
+            spin_unlock(state->fw_lock, irq);
+        state->fw.msc_next_block = 0;
+        return;
+    }
+
+    /* Aborted MSC copy after flash writes started: wipe sector 0 so ROM BOOTSEL recovers safely. */
+    fw_abort_to_bootsel();
 }
 
 /* This is a super-dumb, rudimentary disk, any other scsi command is simply rejected */

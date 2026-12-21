@@ -32,7 +32,7 @@ void kick_watchdog_task(device_t *state) {
     uint32_t current_time         = time_us_32();
 
     /* If a reboot is requested, we'll stop updating watchdog */
-    if (state->reboot_requested)
+    if (is_reboot_requested(state))
         return;
 
     /* If core1 stops updating the timestamp, we'll stop kicking the watchog and reboot */
@@ -46,6 +46,7 @@ void kick_watchdog_task(device_t *state) {
 
 void usb_device_task(device_t *state) {
     tud_task();
+    msc_upgrade_timeout_check(state);
 }
 
 void usb_host_task(device_t *state) {
@@ -140,8 +141,8 @@ void screensaver_task(device_t *state) {
 
 /* Periodically emit heartbeat packets */
 void heartbeat_output_task(device_t *state) {
-    /* If firmware upgrade is in progress, don't touch flash_cs */
-    if (state->fw.upgrade_in_progress)
+    /* If firmware upgrade or reboot is in progress, don't touch flash_cs */
+    if (fw_any_upgrade_in_progress(state) || is_reboot_requested(state))
         return;
 
     if (state->config_mode_active) {
@@ -197,40 +198,81 @@ void process_hid_queue_task(device_t *state) {
 
 /* Task that handles copying firmware from the other device to ours */
 void firmware_upgrade_task(device_t *state) {
-    if (!state->fw.upgrade_in_progress || !state->fw.byte_done)
+    if (DISABLE_FW_UPGRADE)
         return;
 
-    if (queue_is_full(&state->uart_tx_queue))
+    if (!__atomic_load_n(&state->fw.upgrade_in_progress, __ATOMIC_ACQUIRE))
         return;
 
-    /* If we're on the last element of the current page, page is done - write it.
-       Address zero is not the end of a page: nothing has arrived yet */
-    if (TU_U32_BYTE0(state->fw.address) == 0x00 && state->fw.address != 0) {
+    /* Never erase or program flash during the 500 ms watchdog reboot countdown */
+    if (is_reboot_requested(state))
+        return;
 
-        uint32_t page_start_addr = (state->fw.address - 1) & 0xFFFFFF00;
-        write_flash_page((uint32_t)ADDR_FW_RUNNING + page_start_addr - XIP_BASE, state->page_buffer);
+    if (!state->fw.byte_done) {
+        uint64_t now = time_us_64();
+        if (now < state->fw.last_req_us || (now - state->fw.last_req_us) < FW_UART_RETRY_TIMEOUT_US)
+            return;
+
+        if (state->fw.retries < FW_UART_MAX_RETRIES) {
+            if (!queue_is_full(&state->uart_tx_queue) && request_byte(state, state->fw.address))
+                state->fw.retries++;
+            return;
+        }
+
+        /* Retries exhausted: abort cleanly if flash has not been written yet; otherwise
+           erase sector 0 and enter ROM BOOTSEL recovery rather than leaving a partial image. */
+        if (state->fw.pages_written == 0) {
+            uint32_t irq = state->fw_lock ? spin_lock_blocking(state->fw_lock) : 0;
+            __atomic_store_n(&state->fw.upgrade_in_progress, false, __ATOMIC_RELEASE);
+            if (state->fw_lock)
+                spin_unlock(state->fw_lock, irq);
+
+            state->fw.byte_done        = false;
+            state->fw.address          = 0;
+            state->fw.retries          = 0;
+            state->fw.failed_version   = state->fw.peer_version;
+            state->fw.backoff_until_us = now + FW_UART_BACKOFF_US;
+            return;
+        }
+
+        fw_abort_to_bootsel();
+        return;
+    }
+
+    /* Flush each completed 256-byte page once before advancing or completing. */
+    if ((state->fw.address & (FLASH_PAGE_SIZE - 1u)) == 0 &&
+        state->fw.address == (state->fw.pages_written + 1u) * FLASH_PAGE_SIZE) {
+        uint32_t page_start_addr = state->fw.pages_written * FLASH_PAGE_SIZE;
+        write_flash_page(((uint32_t)(uintptr_t)ADDR_FW_RUNNING - XIP_BASE) + page_start_addr, state->page_buffer);
+        state->fw.pages_written++;
     }
 
     /* End condition, when reached the process is completed. */
     if (state->fw.address >= STAGING_IMAGE_SIZE) {
-        state->fw.upgrade_in_progress = 0;
         state->fw.checksum = ~state->fw.checksum;
 
         /* Checksum mismatch, we wipe the stage 2 bootloader and rely on ROM recovery */
-        if(calculate_firmware_crc32() != state->fw.checksum) {
-            flash_range_erase((uint32_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
-            reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
-        }
+        if (calculate_firmware_crc32() != state->fw.checksum) {
+            fw_abort_to_bootsel();
+        } else {
+            uint32_t irq = state->fw_lock ? spin_lock_blocking(state->fw_lock) : 0;
+            /* Set reboot_requested BEFORE clearing upgrade_in_progress so neither core can
+               start another flash write or upgrade during the 500 ms watchdog countdown. */
+            set_reboot_requested(state);
+            __atomic_store_n(&state->fw.upgrade_in_progress, false, __ATOMIC_RELEASE);
+            if (state->fw_lock)
+                spin_unlock(state->fw_lock, irq);
 
-        else {
             state->_running_fw = _firmware_metadata;
-            global_state.reboot_requested = true;
         }
 
         return;
     }
 
-    request_byte(state, state->fw.address);
+    if (queue_is_full(&state->uart_tx_queue))
+        return;
+
+    (void)request_byte(state, state->fw.address);
 }
 
 void packet_receiver_task(device_t *state) {
