@@ -95,13 +95,17 @@ void screensaver_task(device_t *state) {
     if (screensaver->mode == DISABLED)
         return;
 
+    uint64_t effective_idle = screensaver->idle_time_us;
+    if (effective_idle < MIN_SCREENSAVER_IDLE_US)
+        effective_idle = MIN_SCREENSAVER_IDLE_US;
+
     /* System is still not idle for long enough to activate or screensaver mode is not supported */
-    if (inactivity_period < screensaver->idle_time_us || screensaver->mode > MAX_SS_VAL)
+    if (inactivity_period < effective_idle || screensaver->mode > MAX_SS_VAL)
         return;
 
     /* We exceeded the maximum permitted screensaver runtime */
     if (screensaver->max_time_us
-        && inactivity_period > (screensaver->max_time_us + screensaver->idle_time_us))
+        && (inactivity_period - effective_idle) > screensaver->max_time_us)
         return;
 
     /* If we're the selected output and we can only run on inactive output, nothing to do here. */
