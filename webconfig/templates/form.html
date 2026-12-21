@@ -25,7 +25,7 @@
 
   {% elif item.get("elem") == "range" %}
   <div class="clearfix">
-    <form>
+    <form onsubmit="return false;">
       {{ label(item, add='=') }}
 
       {{ input(item, class='input-inline', type='number', name='aInput') }}
@@ -46,7 +46,7 @@
 
   {% elif item["values"] %}
     {{ label(item, class='') }}
-    <select class="api" data-type="{{ item.type }}" data-key="{{ key }}" required>
+    <select class="api" data-type="{{ item.type }}" data-key="{{ key }}" onchange="valueChangedHandler(this)" required>
     <option disabled selected value></option>
 
     {% for k, v in item["values"].items() %}
