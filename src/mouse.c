@@ -88,8 +88,10 @@ float calculate_mouse_acceleration_factor(int32_t offset_x, int32_t offset_y) {
     if (!global_state.config.enable_acceleration)
         return 1.0;
 
-    // Calculate the 2D movement magnitude
-    const float movement_magnitude = sqrtf((float)(offset_x * offset_x) + (float)(offset_y * offset_y));
+    // Calculate the 2D movement magnitude in float to avoid int32_t multiplication overflow UB
+    const float fx = (float)offset_x;
+    const float fy = (float)offset_y;
+    const float movement_magnitude = sqrtf(fx * fx + fy * fy);
 
     if (movement_magnitude <= acceleration[0].value)
         return acceleration[0].factor;
@@ -127,10 +129,38 @@ enum screen_pos_e update_mouse_position(device_t *state, mouse_values_t *values)
     if (state->mouse_zoom)
         reduce_speed = MOUSE_ZOOM_SCALING_FACTOR;
 
-    /* Calculate movement */
+    /* Clamp speed to [1, 128] and use unsigned shift to avoid signed right-shift UB */
+    int32_t sx = current->speed_x;
+    int32_t sy = current->speed_y;
+    if (sx < 1)
+        sx = 1;
+    else if (sx > 128)
+        sx = 128;
+    if (sy < 1)
+        sy = 1;
+    else if (sy > 128)
+        sy = 128;
+
+    uint32_t eff_sx = (uint32_t)sx >> reduce_speed;
+    uint32_t eff_sy = (uint32_t)sy >> reduce_speed;
+
+    /* Calculate movement, clamping float magnitude before int conversion to avoid UB */
     float acceleration_factor = calculate_mouse_acceleration_factor(values->move_x, values->move_y);
-    int offset_x = round(values->move_x * acceleration_factor * (current->speed_x >> reduce_speed));
-    int offset_y = round(values->move_y * acceleration_factor * (current->speed_y >> reduce_speed));
+    float raw_ox = (float)values->move_x * acceleration_factor * (float)eff_sx;
+    float raw_oy = (float)values->move_y * acceleration_factor * (float)eff_sy;
+
+    const float max_step = 100000.0f;
+    if (raw_ox < -max_step)
+        raw_ox = -max_step;
+    else if (raw_ox > max_step)
+        raw_ox = max_step;
+    if (raw_oy < -max_step)
+        raw_oy = -max_step;
+    else if (raw_oy > max_step)
+        raw_oy = max_step;
+
+    int offset_x = (int)roundf(raw_ox);
+    int offset_y = (int)roundf(raw_oy);
 
     /* Determine if our upcoming movement would stay within the screen */
     enum screen_pos_e switch_direction = is_screen_switch_needed(current, state->pointer_x, offset_x);
@@ -237,17 +267,19 @@ void switch_virtual_desktop_macos(device_t *state, int direction) {
 void switch_virtual_desktop(device_t *state, output_t *output, int new_index, int direction) {
     switch (output->os) {
         case MACOS:
+            state->relative_mouse = false;
             switch_virtual_desktop_macos(state, direction);
             break;
 
         case WINDOWS:
-            /* TODO: Switch to relative-only if index > 1, but keep tabs to switch back */
             state->relative_mouse = (new_index > 1);
             break;
 
         case LINUX:
         case ANDROID:
         case OTHER:
+        default:
+            state->relative_mouse = false;
             /* Linux should treat all desktops as a single virtual screen, so you should leave
             screen_count at 1 and it should just work */
             break;
@@ -274,11 +306,12 @@ void do_screen_switch(device_t *state, int direction) {
 
     /* We want to jump in the direction of the other computer */
     if (output->pos != direction) {
-        if (output->screen_index == 1) { /* We are at the border -> switch outputs */
+        if (output->screen_index <= 1) { /* We are at the border -> switch outputs */
             /* No switching allowed if mouse button is held. Should only apply to the border! */
             if (state->mouse_buttons)
                 return;
 
+            state->relative_mouse = false;
             switch_to_another_pc(state, output, 1 - state->active_output, direction);
         }
         /* If here, this output has multiple desktops and we are not on the main one */

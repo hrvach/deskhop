@@ -75,9 +75,12 @@ void toggle_gaming_mode_handler(device_t *state, hid_keyboard_report_t *report) 
 
 /* This key combo locks both outputs simultaneously */
 void screenlock_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
-    hid_keyboard_report_t lock_report = {0}, release_keys = {0};
+    (void)report;
+    hid_keyboard_report_t release_keys = {0};
 
     for (int out = 0; out < NUM_SCREENS; out++) {
+        hid_keyboard_report_t lock_report = {0};
+
         switch (state->config.output[out].os) {
             case WINDOWS:
             case LINUX:
@@ -89,7 +92,7 @@ void screenlock_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
                 lock_report.keycode[0] = HID_KEY_Q;
                 break;
             default:
-                break;
+                continue;
         }
 
         if (BOARD_ROLE == out) {
@@ -189,7 +192,20 @@ void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
 
 /* Function handles request to switch output  */
 void handle_output_select_msg(uart_packet_t *packet, device_t *state) {
-    state->active_output = packet->data[0];
+    uint8_t new_output = packet->data[0];
+    if (new_output >= NUM_SCREENS)
+        return;
+
+    uint8_t prev_output = state->active_output;
+    if (prev_output != new_output) {
+        state->mouse_buttons  = 0;
+        state->relative_mouse = false;
+        if (prev_output < NUM_SCREENS)
+            state->config.output[prev_output].screen_index = 1;
+        state->config.output[new_output].screen_index = 1;
+    }
+
+    __atomic_store_n(&state->active_output, new_output, __ATOMIC_RELEASE);
     if (state->tud_connected)
         release_all_keys(state);
 
@@ -258,6 +274,13 @@ void handle_screensaver_msg(uart_packet_t *packet, device_t *state) {
 /* Process consumer control message */
 void handle_consumer_control_msg(uart_packet_t *packet, device_t *state) {
     queue_cc_packet(packet->data, state);
+    state->last_activity[BOARD_ROLE] = time_us_64();
+}
+
+/* Process system control message */
+void handle_system_control_msg(uart_packet_t *packet, device_t *state) {
+    queue_system_packet(packet->data, state);
+    state->last_activity[BOARD_ROLE] = time_us_64();
 }
 
 /* Process request to store config to flash */
@@ -397,7 +420,19 @@ void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
 
 /* Update output variable, set LED on/off and notify the other board so they are in sync. */
 void set_active_output(device_t *state, uint8_t new_output) {
-    state->active_output = new_output;
+    if (new_output >= NUM_SCREENS)
+        return;
+
+    uint8_t prev_output = state->active_output;
+    if (prev_output != new_output) {
+        state->mouse_buttons  = 0;
+        state->relative_mouse = false;
+        if (prev_output < NUM_SCREENS)
+            state->config.output[prev_output].screen_index = 1;
+        state->config.output[new_output].screen_index = 1;
+    }
+
+    __atomic_store_n(&state->active_output, new_output, __ATOMIC_RELEASE);
     restore_leds(state);
     send_value(new_output, OUTPUT_SELECT_MSG);
 

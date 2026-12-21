@@ -123,18 +123,21 @@ void _configure_flash_cs(enum gpio_override gpo, uint pin_index) {
 
 bool is_bootsel_pressed(void) {
   const uint CS_PIN_INDEX = 1;
+  /* Lock out the peer core before tri-stating QSPI flash CS so Core 0 cannot touch XIP. */
+  multicore_lockout_start_blocking();
   uint32_t flags = save_and_disable_interrupts();
 
   /* Set chip select to high impedance */
   _configure_flash_cs(GPIO_OVERRIDE_LOW, CS_PIN_INDEX);
-  sleep_us(20);
+  busy_wait_us_32(20);
 
-  /* Button pressed pulls pin DOWN, so invert */
+  /* Button pressed pulls pin DOWN, so invert */
   bool button_pressed = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
 
   /* Restore chip select state */
   _configure_flash_cs(GPIO_OVERRIDE_NORMAL, CS_PIN_INDEX);
   restore_interrupts(flags);
+  multicore_lockout_end_blocking();
 
   return button_pressed;
 }
@@ -171,19 +174,26 @@ uint32_t get_ptr_delta(uint32_t current_pointer, device_t *state) {
     return delta;
 }
 
-void fetch_packet(device_t *state) {
-    uint8_t *dst = (uint8_t *)&state->in_packet;
+void peek_packet(const device_t *state, uart_packet_t *out) {
+    uint8_t *dst = (uint8_t *)out;
+    uint32_t ptr = state->dma_ptr;
 
     for (int i = 0; i < RAW_PACKET_LENGTH; i++) {
         /* Skip the header preamble */
         if (i >= START_LENGTH)
-            dst[i - START_LENGTH] = uart_rxbuf[state->dma_ptr];
+            dst[i - START_LENGTH] = uart_rxbuf[ptr];
 
-        state->dma_ptr = NEXT_RING_IDX(state->dma_ptr);
+        ptr = NEXT_RING_IDX(ptr);
     }
 }
 
-/* Validating any input is mandatory. Only packets of these type are allowed
+void fetch_packet(device_t *state) {
+    peek_packet(state, &state->in_packet);
+    uint32_t next_ptr = (state->dma_ptr + RAW_PACKET_LENGTH) & (DMA_RX_BUFFER_SIZE - 1u);
+    __atomic_store_n(&state->dma_ptr, next_ptr, __ATOMIC_RELEASE);
+}
+
+/* Validating any input is mandatory. Only packets of these types are allowed
    to be sent to the device over configuration endpoint. */
 bool validate_packet(uart_packet_t *packet) {
     const enum packet_type_e ALLOWED_PACKETS[] = {

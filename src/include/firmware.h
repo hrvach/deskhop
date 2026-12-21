@@ -26,6 +26,7 @@
   *  Functions to handle incoming UART packets, especially for firmware updates.
   *==============================================================================*/
  void     fetch_packet(device_t *);
+ void     peek_packet(const device_t *, uart_packet_t *);
  uint32_t get_ptr_delta(uint32_t, device_t *);
  bool     is_start_of_packet(device_t *);
  void     request_byte(device_t *, uint32_t);

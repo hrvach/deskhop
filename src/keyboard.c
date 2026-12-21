@@ -96,15 +96,15 @@ hotkey_combo_t hotkeys[] = {
 
     /* Hold down left shift + right shift + F12 + A ==> firmware upgrade mode for board A (kbd) */
     {.modifier       = KEYBOARD_MODIFIER_RIGHTSHIFT | KEYBOARD_MODIFIER_LEFTSHIFT,
-     .keys           = {HID_KEY_A},
-     .key_count      = 1,
+     .keys           = {HID_KEY_F12, HID_KEY_A},
+     .key_count      = 2,
      .acknowledge    = true,
      .action_handler = &fw_upgrade_hotkey_handler_A},
 
     /* Hold down left shift + right shift + F12 + B ==> firmware upgrade mode for board B (mouse) */
     {.modifier       = KEYBOARD_MODIFIER_RIGHTSHIFT | KEYBOARD_MODIFIER_LEFTSHIFT,
-     .keys           = {HID_KEY_B},
-     .key_count      = 1,
+     .keys           = {HID_KEY_F12, HID_KEY_B},
+     .key_count      = 2,
      .acknowledge    = true,
      .action_handler = &fw_upgrade_hotkey_handler_B}};
 
@@ -141,8 +141,12 @@ bool check_specific_hotkey(hotkey_combo_t keypress, const hid_keyboard_report_t 
 
 /* Go through the list of hotkeys, check if any of them match. */
 hotkey_combo_t *check_all_hotkeys(hid_keyboard_report_t *report, device_t *state) {
-    for (int n = 0; n < ARRAY_SIZE(hotkeys); n++) {
-        if (check_specific_hotkey(hotkeys[n], report)) {
+    for (size_t n = 0; n < ARRAY_SIZE(hotkeys); n++) {
+        hotkey_combo_t combo = hotkeys[n];
+        if (n == 0 && state != NULL && state->config.hotkey_toggle != 0)
+            combo.keys[0] = state->config.hotkey_toggle;
+
+        if (check_specific_hotkey(combo, report)) {
             return &hotkeys[n];
         }
     }
@@ -160,17 +164,34 @@ void update_kbd_state(device_t *state, hid_keyboard_report_t *report, uint8_t de
     if (device_idx >= MAX_DEVICES)
         return;
 
+    uint32_t irq = state->kbd_state_lock ? spin_lock_blocking(state->kbd_state_lock) : 0;
+
     /* Update the keyboard state for this device */
     memcpy(&state->local_kbd_states[device_idx], report, sizeof(hid_keyboard_report_t));
 
     /* Track the largest keyboard index we have */
     if (state->max_kbd_idx < device_idx)
         state->max_kbd_idx = device_idx;
+
+    if (state->kbd_state_lock)
+        spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* Update the struct storing the state of the keyboard(s) connected to the other board */
 void update_remote_kbd_state(device_t *state, hid_keyboard_report_t *report) {
+    uint32_t irq = state->kbd_state_lock ? spin_lock_blocking(state->kbd_state_lock) : 0;
     memcpy(&state->remote_kbd_state, report, sizeof(hid_keyboard_report_t));
+    if (state->kbd_state_lock)
+        spin_unlock(state->kbd_state_lock, irq);
+}
+
+/* Clear all local keyboard states (synchronized with Core 0 GET_REPORT reader) */
+void clear_local_kbd_states(device_t *state) {
+    uint32_t irq = state->kbd_state_lock ? spin_lock_blocking(state->kbd_state_lock) : 0;
+    memset(state->local_kbd_states, 0, sizeof(state->local_kbd_states));
+    state->max_kbd_idx = 0;
+    if (state->kbd_state_lock)
+        spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* Add keys from source to destination, avoiding duplicates */
@@ -189,8 +210,12 @@ static void add_keys(hid_keyboard_report_t *dest, const hid_keyboard_report_t *s
 
 /* Release all keys */
 void release_all_keys(device_t *state) {
+    uint32_t irq = state->kbd_state_lock ? spin_lock_blocking(state->kbd_state_lock) : 0;
     memset(state->local_kbd_states, 0, sizeof(state->local_kbd_states));
     memset(&state->remote_kbd_state, 0, sizeof(hid_keyboard_report_t));
+    state->max_kbd_idx = 0;
+    if (state->kbd_state_lock)
+        spin_unlock(state->kbd_state_lock, irq);
     
     static hid_keyboard_report_t empty_report = {0};
     queue_kbd_report(&empty_report, state);
@@ -201,8 +226,14 @@ void release_all_keys(device_t *state) {
 void combine_kbd_states(device_t *state, hid_keyboard_report_t *combined_report) {
     memset(combined_report, 0, sizeof(hid_keyboard_report_t));
 
+    uint32_t irq = state->kbd_state_lock ? spin_lock_blocking(state->kbd_state_lock) : 0;
+
+    uint8_t max_idx = state->max_kbd_idx;
+    if (max_idx >= MAX_DEVICES)
+        max_idx = MAX_DEVICES - 1;
+
     /* Combine all local keyboards up to max_kbd_idx */
-    for (uint8_t i = 0; i <= state->max_kbd_idx; i++) {
+    for (uint8_t i = 0; i <= max_idx; i++) {
         combined_report->modifier |= state->local_kbd_states[i].modifier;
         add_keys(combined_report, &state->local_kbd_states[i]);
     }
@@ -210,6 +241,9 @@ void combine_kbd_states(device_t *state, hid_keyboard_report_t *combined_report)
     /* Add remote keyboard */
     combined_report->modifier |= state->remote_kbd_state.modifier;
     add_keys(combined_report, &state->remote_kbd_state);
+
+    if (state->kbd_state_lock)
+        spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* ==================================================== *
@@ -338,6 +372,10 @@ void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
 }
 
 void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_interface_t *iface) {
+    (void)itf;
+    if (raw_report == NULL || iface == NULL || length <= 0)
+        return;
+
     /* Consumer interfaces may omit the report ID. */
     int data_len = length - iface->uses_report_id;
 
@@ -346,18 +384,21 @@ void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
 
     uint8_t *data = raw_report + iface->uses_report_id;
     uint8_t new_report[CONSUMER_CONTROL_LENGTH] = {0};
-    uint16_t *report_ptr = (uint16_t *)new_report;
     device_t *state = &global_state;
     keyboard_t *keyboard = get_keyboard(iface, raw_report[0]);
 
     /* If consumer control is variable, read the values from cc_array and send as array. */
     if (iface->consumer.is_variable) {
+        if (keyboard == NULL)
+            return;
+
         for (int i = 0; i < MAX_CC_BUTTONS && i < 8 * data_len; i++) {
             int bit_idx = i % 8;
             int byte_idx = i >> 3;
 
             if ((data[byte_idx] >> bit_idx) & 1) {
-                report_ptr[0] = keyboard->cc_array[i];
+                uint16_t usage = keyboard->cc_array[i];
+                memcpy(new_report, &usage, sizeof(usage));
             }
         }
     }
@@ -366,29 +407,24 @@ void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
             new_report[i] = data[i];
     }
 
-    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
-        send_consumer_control(new_report, state);
-    } else {
-        queue_packet((uint8_t *)new_report, CONSUMER_CONTROL_MSG, CONSUMER_CONTROL_LENGTH);
-    }
+    send_consumer_control(new_report, state);
 }
 
 void process_system_report(uint8_t *raw_report, int length, uint8_t itf, hid_interface_t *iface) {
+    (void)itf;
+    if (raw_report == NULL || iface == NULL || length <= 0)
+        return;
+
     int data_len = length - iface->uses_report_id;
 
     if (data_len < SYSTEM_CONTROL_LENGTH)
         return;
 
     uint8_t *data = raw_report + iface->uses_report_id;
-    uint16_t new_report = data[0];
-    uint8_t *report_ptr = (uint8_t *)&new_report;
+    uint8_t new_report = data[0];
     device_t *state = &global_state;
 
-    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
-        send_system_control(report_ptr, state);
-    } else {
-        queue_packet(report_ptr, SYSTEM_CONTROL_MSG, SYSTEM_CONTROL_LENGTH);
-    }
+    send_system_control(&new_report, state);
 }
 
 /* Look up a registered report ID, falling back to the primary keyboard if unknown. */
@@ -417,7 +453,7 @@ keyboard_t *get_or_add_keyboard(hid_interface_t *iface, uint8_t report_id) {
     }
 
     if (iface->num_keyboards >= MAX_KEYBOARDS)
-        return &iface->keyboards[PRIMARY_KEYBOARD];
+        return NULL;
 
     keyboard_t *kb = &iface->keyboards[iface->num_keyboards];
 

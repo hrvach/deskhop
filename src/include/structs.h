@@ -108,6 +108,7 @@ typedef struct {
     hid_keyboard_report_t local_kbd_states[MAX_DEVICES]; // Store keyboard states
     hid_keyboard_report_t remote_kbd_state;              // Store combined remote keyboard state
     uint8_t max_kbd_idx;                                 // Store largest kbd_idx seen
+    spin_lock_t *kbd_state_lock;                         // Protects cross-core keyboard state reads/writes
 
     int16_t pointer_x; // Store and update the location of our mouse pointer
     int16_t pointer_y;
@@ -138,6 +139,7 @@ typedef struct {
 
     /* Connection status flags */
     bool tud_connected;      // True when TinyUSB device successfully connects
+    bool tud_ready_cached;   // Core-0-updated cache of tud_ready() for Core 1 tasks
     bool keyboard_connected; // True when our keyboard is connected locally
     bool mouse_connected;    // True when our mouse is connected locally
 
