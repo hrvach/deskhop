@@ -154,15 +154,15 @@ static void store_nkro_block(
 
 /* Store descriptor values so they can later be used to interpret reports. */
 void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
-    /* Parse time: an unseen report ID claims its own keyboard_t. */
-    keyboard_t *keyboard = get_or_add_keyboard(iface, src->report_id);
+    (void)dst;
 
     /* Constants are normally used for padding, so skip'em */
     if (src->item_type == CONSTANT)
         return;
 
-    /* Prevent overwriting more memory than we have */
-    if (iface->num_keyboards >= MAX_KEYBOARDS)
+    /* Parse time: an unseen report ID claims its own keyboard_t, or returns NULL when full */
+    keyboard_t *keyboard = get_or_add_keyboard(iface, src->report_id);
+    if (keyboard == NULL)
         return;
 
     bool is_modifier = is_modifier_descriptor(src);
@@ -175,7 +175,8 @@ void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid
     /* We found a keyboard on this interface for a specific report id. */
     if (!keyboard->is_found) {
         keyboard->is_found = true;
-        iface->num_keyboards++;
+        if (iface->num_keyboards < MAX_KEYBOARDS)
+            iface->num_keyboards++;
     }
 }
 
@@ -333,19 +334,24 @@ int32_t _extract_kbd_boot(uint8_t *raw_report, int len, hid_keyboard_report_t *r
 }
 
 int32_t _extract_kbd_other(uint8_t *raw_report, int len, hid_interface_t *iface, hid_keyboard_report_t *report) {
+    if (len <= 0)
+        return -1;
+
     keyboard_t *kb = get_keyboard(iface, raw_report[0]);
     uint8_t *src = raw_report;
 
-    if (iface->uses_report_id)
+    if (iface->uses_report_id) {
         src++;
+        len--;
+    }
 
-    if (kb->modifier.offset_idx >= len - 1)
+    if (len <= 0 || kb->modifier.offset_idx >= (uint16_t)len)
         return -1;
 
     report->modifier = src[kb->modifier.offset_idx];
 
-    for (int i=0, j=0; i < TU_MIN(len - 1, MAX_KEYS) && j < KEYS_IN_USB_REPORT; i++) {
-        if(kb->key_array[i])
+    for (int i = 0, j = 0; i < TU_MIN(len, MAX_KEYS) && j < KEYS_IN_USB_REPORT; i++) {
+        if (kb->key_array[i])
             report->keycode[j++] = src[i];
     }
 
@@ -353,6 +359,9 @@ int32_t _extract_kbd_other(uint8_t *raw_report, int len, hid_interface_t *iface,
 }
 
 int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, hid_keyboard_report_t *report) {
+    if (len <= 0)
+        return -1;
+
     keyboard_t *kb = get_keyboard(iface, raw_report[0]);
     uint8_t *ptr = raw_report;
     int key_count = 0;
@@ -363,11 +372,11 @@ int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, 
         len--;
     }
 
-    if (kb->nkro_count == 0)
+    if (len <= 0 || kb->nkro_count == 0)
         return -1;
 
     /* We expect modifier to be 8 bits long, otherwise we'll fallback to boot mode */
-    if (kb->modifier.size != MODIFIER_BIT_LENGTH || kb->modifier.offset_idx >= len)
+    if (kb->modifier.size != MODIFIER_BIT_LENGTH || kb->modifier.offset_idx >= (uint16_t)len)
         return -1;
 
     report->modifier = ptr[kb->modifier.offset_idx];
@@ -383,6 +392,10 @@ int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, 
 
 int32_t extract_kbd_data(
     uint8_t *raw_report, int len, uint8_t itf, hid_interface_t *iface, hid_keyboard_report_t *report) {
+    (void)itf;
+    if (raw_report == NULL || iface == NULL || report == NULL || len <= 0)
+        return -1;
+
     keyboard_t *keyboard = get_keyboard(iface, raw_report[0]);
 
     /* Clear the report to start fresh */

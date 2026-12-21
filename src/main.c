@@ -42,7 +42,8 @@ int main(void) {
     // Initial state, A is the default output
     set_active_output(device, OUTPUT_A);
 
-    // Start core 1 after hardware and shared state initialization is complete
+    // Arm lockout victim handler on Core 0 before launching Core 1
+    multicore_lockout_victim_init();
     multicore_launch_core1(core1_main);
 
     // Setup the watchdog so we reboot and recover from a crash
@@ -65,6 +66,8 @@ void core1_main() {
         [6] = {.exec = &heartbeat_output_task,   .frequency = _HZ(1)},       // | Output periodic heartbeats
     };                                                                       // `----- then go back and repeat forever
     const int NUM_TASKS = ARRAY_SIZE(tasks_core1);
+
+    multicore_lockout_victim_init();
 
     while (true) {
         // Update the timestamp, so core0 can figure out if we're dead

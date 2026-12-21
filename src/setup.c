@@ -237,6 +237,10 @@ void initial_setup(device_t *state) {
     /* Initialize UART queue */
     queue_init(&state->uart_tx_queue, sizeof(uart_packet_t), UART_QUEUE_LENGTH);
 
+    /* Claim spinlock synchronizing Core 0 GET_REPORT reads with Core 1 keyboard state */
+    int kbd_lock_num      = spin_lock_claim_unused(true);
+    state->kbd_state_lock = spin_lock_init((uint)kbd_lock_num);
+
     /* Apply the configured default for gaming mode (relative mode + switching lock) */
     state->gaming_mode = state->config.gaming_mode_default;
 

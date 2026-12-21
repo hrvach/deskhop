@@ -72,6 +72,7 @@ const uart_handler_t uart_handler[] = {
     {.type = FLASH_LED_MSG, .handler = handle_flash_led_msg},
     {.type = GAMING_MODE_MSG, .handler = handle_toggle_gaming_msg},
     {.type = CONSUMER_CONTROL_MSG, .handler = handle_consumer_control_msg},
+    {.type = SYSTEM_CONTROL_MSG, .handler = handle_system_control_msg},
     {.type = SCREENSAVER_MSG, .handler = handle_screensaver_msg},
 
     /* Config */
@@ -95,7 +96,7 @@ void process_packet(uart_packet_t *packet, device_t *state) {
     if (!verify_checksum(packet))
         return;
 
-    for (int i = 0; i < ARRAY_SIZE(uart_handler); i++) {
+    for (size_t i = 0; i < ARRAY_SIZE(uart_handler); i++) {
         if (uart_handler[i].type == packet->type) {
             uart_handler[i].handler(packet, state);
             return;
