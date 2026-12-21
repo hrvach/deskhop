@@ -291,7 +291,7 @@ void do_screen_switch(device_t *state, int direction) {
         switch_virtual_desktop(state, output, output->screen_index + 1, direction);
 }
 
-static inline bool extract_value(bool uses_id, int32_t *dst, report_val_t *src, uint8_t *raw_report, int len) {
+static inline bool extract_value(bool uses_id, int32_t *dst, report_val_t *src, uint8_t *raw_report, int len, bool is_signed) {
     /* The report must contain at least one payload byte. */
     if (len <= uses_id)
         return false;
@@ -301,31 +301,40 @@ static inline bool extract_value(bool uses_id, int32_t *dst, report_val_t *src, 
         return false;
 
     /* Extract the value, adjust pointer and length if report ID is used */
-    *dst = get_report_value(raw_report + uses_id, len - uses_id, src);
+    *dst = get_report_value(raw_report + uses_id, len - uses_id, src, is_signed);
     return true;
 }
 
 void extract_report_values(uint8_t *raw_report, int len, device_t *state, mouse_values_t *values, hid_interface_t *iface) {
+    if (raw_report == NULL || len <= 0) {
+        values->buttons = state->mouse_buttons;
+        return;
+    }
+
     /* Interpret values depending on the current protocol used. */
     if (iface->protocol == HID_PROTOCOL_BOOT) {
-        hid_mouse_report_t *mouse_report = (hid_mouse_report_t *)raw_report;
+        /* Standard boot mouse report requires at least 3 bytes (buttons, x, y); wheel and pan are optional. */
+        if (len < 3) {
+            values->buttons = state->mouse_buttons;
+            return;
+        }
 
-        values->move_x  = mouse_report->x;
-        values->move_y  = mouse_report->y;
-        values->wheel   = mouse_report->wheel;
-        values->pan     = mouse_report->pan;
-        values->buttons = mouse_report->buttons;
+        values->buttons = raw_report[0];
+        values->move_x  = (int8_t)raw_report[1];
+        values->move_y  = (int8_t)raw_report[2];
+        values->wheel   = (len >= 4) ? (int8_t)raw_report[3] : 0;
+        values->pan     = (len >= 5) ? (int8_t)raw_report[4] : 0;
         return;
     }
     mouse_t *mouse = &iface->mouse;
     bool uses_id = iface->uses_report_id;
 
-    extract_value(uses_id, &values->move_x, &mouse->move_x, raw_report, len);
-    extract_value(uses_id, &values->move_y, &mouse->move_y, raw_report, len);
-    extract_value(uses_id, &values->wheel, &mouse->wheel, raw_report, len);
-    extract_value(uses_id, &values->pan, &mouse->pan, raw_report, len);
+    extract_value(uses_id, &values->move_x, &mouse->move_x, raw_report, len, true);
+    extract_value(uses_id, &values->move_y, &mouse->move_y, raw_report, len, true);
+    extract_value(uses_id, &values->wheel, &mouse->wheel, raw_report, len, true);
+    extract_value(uses_id, &values->pan, &mouse->pan, raw_report, len, true);
 
-    if (!extract_value(uses_id, &values->buttons, &mouse->buttons, raw_report, len)) {
+    if (!extract_value(uses_id, &values->buttons, &mouse->buttons, raw_report, len, false)) {
         values->buttons = state->mouse_buttons;
     }
 }

@@ -14,6 +14,8 @@
 #include "main.h"
 
 #define IS_BLOCK_END (parser->collection.start == parser->collection.end)
+#define MAX_HID_REPORT_COUNT 256u
+#define MAX_HID_REPORT_BITS  4096u
 
 enum { SIZE_0_BIT = 0, SIZE_8_BIT = 1, SIZE_16_BIT = 2, SIZE_32_BIT = 3 };
 const uint8_t SIZE_LOOKUP[4] = {0, 1, 2, 4};
@@ -57,14 +59,14 @@ uint32_t get_current_offset(parser_state_t *parser) {
 /* Return the usage for element i. Once the local usage list is exhausted
    the last declared usage repeats (HID spec). */
 uint16_t get_usage(parser_state_t *parser, int i) {
-    int idx;
+    uint32_t idx;
 
-    if (parser->usage_count == 0) {
+    if (parser->usage_count == 0 || i < 0) {
         idx = 0;                      /* use carried/default usage */
-    } else if (i >= parser->usage_count) {
-        idx = parser->usage_count - 1;
+    } else if ((uint32_t)i >= parser->usage_count) {
+        idx = parser->usage_count - 1u;
     } else {
-        idx = i;
+        idx = (uint32_t)i;
     }
 
     uint16_t *slot = parser->p_usage + idx;
@@ -99,7 +101,7 @@ void store_element(parser_state_t *parser, report_val_t *val, uint16_t usage, ui
 
 void handle_global_item(parser_state_t *parser, item_t *item) {
     if (item->hdr.tag == RI_GLOBAL_REPORT_ID) {
-        parser->report_id = item->val;
+        parser->report_id = (int)(item->val & 0xFFu);
     }
 
     parser->globals[item->hdr.tag] = *item;
@@ -124,21 +126,35 @@ void handle_main_input(parser_state_t *parser, item_t *item, hid_interface_t *if
     uint32_t count = parser->globals[RI_GLOBAL_REPORT_COUNT].val;
     report_val_t val = {0};
 
+    if (size == 0 || count == 0)
+        return;
+
     /* Swap count and size for 1-bit variables, it makes sense to process e.g. NKRO with
        size = 1 and count = 240 in one go instead of doing 240 iterations
        Don't do this if there are usages in the queue, though.
        */
     if (size == 1 && parser->usage_count <= 1) {
+        if (count > MAX_HID_REPORT_BITS)
+            count = MAX_HID_REPORT_BITS;
         size  = count;
         count = 1;
+    } else {
+        /* Cap REPORT_COUNT and REPORT_SIZE so malicious descriptors cannot trip the watchdog */
+        if (count > MAX_HID_REPORT_COUNT)
+            count = MAX_HID_REPORT_COUNT;
+        if (size > MAX_HID_REPORT_BITS)
+            size = MAX_HID_REPORT_BITS;
     }
 
-    uint32_t *current_offset = get_or_create_report_offset(parser, parser->report_id);
+    uint32_t *current_offset = get_or_create_report_offset(parser, (uint8_t)parser->report_id);
     if (!current_offset)
         return;
 
-    for (int i = 0; i < count; i++) {
-        store_element(parser, &val, get_usage(parser, i), item->val, size, iface);
+    for (uint32_t i = 0; i < count; i++) {
+        if (*current_offset > UINT16_MAX - size)
+            break;
+
+        store_element(parser, &val, get_usage(parser, (int)i), item->val, (uint16_t)size, iface);
 
         /* Use the parsed data to populate internal device structures */
         extract_data(iface, &val);
@@ -197,12 +213,36 @@ void parse_report_descriptor(hid_interface_t *iface,
                             ) {
     item_t item = {0};
 
+    if (iface == NULL || report == NULL || desc_len <= 0)
+        return;
+
     /* Wipe parser_state clean */
     memset(&parser_state, 0, sizeof(parser_state_t));
     parser_state.p_usage = parser_state.usages;
 
     while (desc_len > 0) {
-        item.hdr = *(header_t *)report++;
+        /* HID Long Items (0xFE): [0xFE, bDataSize, bLongItemTag, data...] */
+        if (*report == 0xFEu) {
+            if (desc_len < 3)
+                break;
+            int long_len = report[1];
+            if (desc_len - 3 < long_len)
+                break;
+            report += 3 + long_len;
+            desc_len -= 3 + long_len;
+            continue;
+        }
+
+        memcpy(&item.hdr, report, sizeof(item.hdr));
+        int data_size = SIZE_LOOKUP[item.hdr.size];
+
+        /* Ensure the remaining descriptor holds the entire item payload before reading it */
+        if (desc_len - 1 < data_size)
+            break;
+
+        report++;
+        desc_len--;
+
         item.val = get_descriptor_value(report, item.hdr.size);
 
         switch (item.hdr.type) {
@@ -218,8 +258,8 @@ void parse_report_descriptor(hid_interface_t *iface,
                 handle_local_item(&parser_state, &item);
                 break;
         }
-        /* Move to the next position and decrement size by header length + data length */
-        report += SIZE_LOOKUP[item.hdr.size];
-        desc_len -= (SIZE_LOOKUP[item.hdr.size] + 1);
+        /* Move to the next position and decrement remaining length by data length */
+        report += data_size;
+        desc_len -= data_size;
     }
 }
