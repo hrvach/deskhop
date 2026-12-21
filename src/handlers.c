@@ -144,6 +144,10 @@ void disable_screensaver_hotkey_handler(device_t *state, hid_keyboard_report_t *
 
 /* Put the device into a special configuration mode */
 void config_enable_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
+    /* Do not trigger a reboot or config toggle while an in-place flash upgrade is active */
+    if (fw_any_upgrade_in_progress(state))
+        return;
+
     /* If config mode is already active, skip this and reboot to return to normal mode */
     if (!state->config_mode_active) {
         watchdog_hw->scratch[5] = MAGIC_WORD_1;
@@ -151,7 +155,7 @@ void config_enable_hotkey_handler(device_t *state, hid_keyboard_report_t *report
     }
 
     release_all_keys(state);
-    state->reboot_requested = true;
+    set_reboot_requested(state);
 };
 
 
@@ -325,69 +329,109 @@ void handle_api_read_all_msg(uart_packet_t *packet, device_t *state) {
 
 /* Process request packet and create a response */
 void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
-    uint32_t address = packet->data32[0];
+    /* Compile-time kill-switch: refuse firmware reads over UART when disabled */
+    if (DISABLE_FW_UPGRADE)
+        return;
 
-    if (address >= STAGING_IMAGE_SIZE)
+    /* Refuse to serve flash reads while an upgrade or watchdog reboot is in progress */
+    if (state != NULL && (fw_any_upgrade_in_progress(state) || is_reboot_requested(state)))
+        return;
+
+    uint32_t address;
+    memcpy(&address, packet->data, sizeof(address));
+
+    if ((address & 3u) != 0 || address > STAGING_IMAGE_SIZE - sizeof(uint32_t))
         return;
 
     /* Add requested data to bytes 4-7 in the packet and return it with a different type */
-    uint32_t data = *(uint32_t *)&ADDR_FW_RUNNING[address];
-    packet->data32[1] = data;
+    uint32_t data;
+    memcpy(&data, &ADDR_FW_RUNNING[address], sizeof(uint32_t));
+    memcpy(&packet->data[4], &data, sizeof(data));
 
     queue_packet(packet->data, RESPONSE_BYTE_MSG, PACKET_DATA_LENGTH);
 }
 
 /* Process response message following a request we sent to read a byte */
-/* state->page_offset and state->page_number are kept locally and compared to returned values */
+/* state->fw.address tracks the expected word offset locally and is compared to returned values */
 void handle_response_byte_msg(uart_packet_t *packet, device_t *state) {
-    uint16_t offset = packet->data[0];
-    uint32_t address = packet->data32[0];
-
-    if (address != state->fw.address) {
-        state->fw.upgrade_in_progress = false;
-        state->fw.address = 0;
+    if (DISABLE_FW_UPGRADE || is_reboot_requested(state))
         return;
-    }
-    else {
-        /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
-        if((address & 0xfff) == 0x000)
-            toggle_led();
-    }
+
+    if (!__atomic_load_n(&state->fw.upgrade_in_progress, __ATOMIC_ACQUIRE) || state->fw.byte_done)
+        return;
+
+    uint32_t address;
+    memcpy(&address, packet->data, sizeof(address));
+
+    /* Ignore stale/duplicate or mismatched responses instead of aborting mid-transfer;
+       genuine stalls are handled by the bounded retry timer in firmware_upgrade_task(). */
+    if (address != state->fw.address)
+        return;
+
+    if ((address & 3u) != 0 || address > STAGING_IMAGE_SIZE - sizeof(uint32_t))
+        return;
+
+    /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
+    if ((address & 0xfffu) == 0x000u)
+        toggle_led();
+
+    uint16_t offset = (uint16_t)(address & 0xFFu);
 
     /* Update checksum as we receive each byte */
     if (address < STAGING_IMAGE_SIZE - FLASH_SECTOR_SIZE)
-        for (int i=0; i<4; i++)
+        for (int i = 0; i < 4; i++)
             state->fw.checksum = crc32_iter(state->fw.checksum, packet->data[4 + i]);
 
-    memcpy(state->page_buffer + offset, &packet->data32[1], sizeof(uint32_t));
+    memcpy(state->page_buffer + offset, &packet->data[4], sizeof(uint32_t));
 
-    /* Neeeeeeext byte, please! */
+    /* Neeeeeeext word, please! */
     state->fw.address += sizeof(uint32_t);
+    state->fw.retries = 0;
     state->fw.byte_done = true;
 }
 
 /* Process a request to read a firmware package from flash */
 void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
-    uint16_t other_running_version = packet->data16[0];
+    uint16_t other_running_version;
+    memcpy(&other_running_version, packet->data, sizeof(other_running_version));
 
     /* Compile-time kill-switch: never kick off a cross-device firmware copy */
     if (DISABLE_FW_UPGRADE)
         return;
 
-    if (state->fw.upgrade_in_progress)
+    if (fw_any_upgrade_in_progress(state) || is_reboot_requested(state))
         return;
 
     /* If the other board isn't running a newer version, we are done */
     if (other_running_version <= state->_running_fw.version)
         return;
 
-    /* It is? Ok, kick off the firmware upgrade */
-    state->fw = (fw_upgrade_state_t) {
-        .upgrade_in_progress = true,
-        .byte_done = true,
-        .address = 0,
-        .checksum = 0xffffffff,
-    };
+    /* Suppress immediate re-trigger on a peer version that just stalled before first flash write */
+    if (other_running_version == state->fw.failed_version &&
+        time_us_64() < state->fw.backoff_until_us)
+        return;
+
+    uint32_t irq = state->fw_lock ? spin_lock_blocking(state->fw_lock) : 0;
+    if (__atomic_load_n(&state->fw.upgrade_in_progress, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&state->fw.msc_in_progress, __ATOMIC_ACQUIRE) ||
+        is_reboot_requested(state)) {
+        if (state->fw_lock)
+            spin_unlock(state->fw_lock, irq);
+        return;
+    }
+
+    /* Kick off the UART firmware upgrade without clobbering MSC or backoff state */
+    state->fw.address       = 0;
+    state->fw.checksum      = 0xffffffffu;
+    state->fw.pages_written = 0;
+    state->fw.last_req_us   = 0;
+    state->fw.peer_version  = other_running_version;
+    state->fw.retries       = 0;
+    state->fw.byte_done     = true;
+    __atomic_store_n(&state->fw.upgrade_in_progress, true, __ATOMIC_RELEASE);
+
+    if (state->fw_lock)
+        spin_unlock(state->fw_lock, irq);
 }
 
 

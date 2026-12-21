@@ -53,22 +53,56 @@ uint32_t calculate_firmware_crc32(void) {
  * Flash and config functions
  * ================================================== */
 
+bool fw_any_upgrade_in_progress(const device_t *state) {
+    return __atomic_load_n(&state->fw.upgrade_in_progress, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&state->fw.msc_in_progress, __ATOMIC_ACQUIRE);
+}
+
+void fw_abort_to_bootsel(void) {
+    multicore_lockout_start_blocking();
+    (void)save_and_disable_interrupts();
+    flash_range_erase((uint32_t)(uintptr_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
+    reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
+}
+
 void wipe_config(void) {
+    if (fw_any_upgrade_in_progress(&global_state) || is_reboot_requested(&global_state))
+        return;
+
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
+
+    multicore_lockout_start_blocking();
     uint32_t ints = save_and_disable_interrupts();
-    flash_range_erase((uint32_t)ADDR_CONFIG - XIP_BASE, FLASH_SECTOR_SIZE);
+    flash_range_erase((uint32_t)(uintptr_t)ADDR_CONFIG - XIP_BASE, FLASH_SECTOR_SIZE);
     restore_interrupts(ints);
+    multicore_lockout_end_blocking();
+
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
 }
 
 void write_flash_page(uint32_t target_addr, uint8_t *buffer) {
+    if ((target_addr & (FLASH_PAGE_SIZE - 1u)) != 0)
+        return;
+
     /* Start of sector == first 256-byte page in a 4096 byte block */
     bool is_sector_start = (target_addr & 0xf00) == 0;
 
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
+
+    multicore_lockout_start_blocking();
     uint32_t ints = save_and_disable_interrupts();
     if (is_sector_start)
         flash_range_erase(target_addr, FLASH_SECTOR_SIZE);
 
     flash_range_program(target_addr, buffer, FLASH_PAGE_SIZE);
     restore_interrupts(ints);
+    multicore_lockout_end_blocking();
+
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
 }
 
 void load_config(device_t *state) {
@@ -95,19 +129,25 @@ void load_config(device_t *state) {
         memcpy(running_config, &default_config, sizeof(config_t));
 }
 
+_Static_assert(sizeof(config_t) <= FLASH_PAGE_SIZE, "config_t must fit in one flash page");
+
 void save_config(device_t *state) {
+    if (fw_any_upgrade_in_progress(state) || is_reboot_requested(state))
+        return;
+
     uint8_t *raw_config = (uint8_t *)&state->config;
+    uint8_t page_buf[FLASH_PAGE_SIZE];
 
     /* Calculate and update checksum, size without checksum */
-    uint32_t checksum      = calc_crc32(raw_config, offsetof(config_t, checksum));;
+    uint32_t checksum      = calc_crc32(raw_config, offsetof(config_t, checksum));
     state->config.checksum = checksum;
 
-    /* Copy the config to buffer and pad the rest with zeros */
-    memcpy(state->page_buffer, raw_config, sizeof(config_t));
-    memset(state->page_buffer + sizeof(config_t), 0, FLASH_PAGE_SIZE - sizeof(config_t));
+    /* Copy the config to stack buffer and pad the rest with zeros */
+    memcpy(page_buf, raw_config, sizeof(config_t));
+    memset(page_buf + sizeof(config_t), 0, FLASH_PAGE_SIZE - sizeof(config_t));
 
     /* Write the new config to flash */
-    write_flash_page((uint32_t)ADDR_CONFIG - XIP_BASE, state->page_buffer);
+    write_flash_page((uint32_t)(uintptr_t)ADDR_CONFIG - XIP_BASE, page_buf);
 }
 
 void reset_config_timer(device_t *state) {
@@ -139,14 +179,18 @@ bool is_bootsel_pressed(void) {
   return button_pressed;
 }
 
-void request_byte(device_t *state, uint32_t address) {
+bool request_byte(device_t *state, uint32_t address) {
     uart_packet_t packet = {
-        .data32[0] = address,
         .type = REQUEST_BYTE_MSG,
     };
-    state->fw.byte_done = false;
+    memcpy(packet.data, &address, sizeof(address));
 
-    queue_try_add(&global_state.uart_tx_queue, &packet);
+    if (!queue_try_add(&state->uart_tx_queue, &packet))
+        return false;
+
+    state->fw.byte_done   = false;
+    state->fw.last_req_us = time_us_64();
+    return true;
 }
 
 void reboot(void) {
@@ -249,6 +293,9 @@ static void cdc_write_str(const char *str) {
 
 
 int dh_debug_printf(const char *format, ...) {
+    /* TinyUSB device stack runs exclusively on Core 0; never invoke tud_task/CDC from Core 1. */
+    if (get_core_num() != 0)
+        return 0;
     va_list args;
     va_start(args, format);
     char buffer[512];

@@ -308,7 +308,7 @@ void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
         return;
 
     /* No more keys accepted if we're about to reboot */
-    if (global_state.reboot_requested)
+    if (is_reboot_requested(&global_state))
         return;
 
     extract_kbd_data(raw_report, length, itf, iface, &new_report);

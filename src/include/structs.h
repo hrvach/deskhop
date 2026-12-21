@@ -58,11 +58,24 @@ typedef struct {
 typedef enum { IDLE, READING_PACKET, PROCESSING_PACKET } receiver_state_t;
 
 typedef struct {
-    uint32_t address;         // Address we're sending to the other box
-    uint32_t checksum;
+    uint32_t address;           // Address we're requesting from the other box
+    uint32_t checksum;          // Running CRC32 for UART firmware transfer
+    uint32_t pages_written;     // Number of flash pages written during current UART transfer
+    uint64_t last_req_us;       // Timestamp of last UART REQUEST_BYTE_MSG sent
+    uint64_t backoff_until_us;  // Backoff deadline after a pre-write UART abort
     uint16_t version;
-    bool byte_done;           // Has the byte been successfully transferred
-    bool upgrade_in_progress; // True if firmware transfer from the other box is in progress
+    uint16_t peer_version;      // Peer version currently being pulled over UART
+    uint16_t failed_version;    // Peer version suppressed during backoff window
+    uint8_t retries;            // Retry counter for current UART address
+    bool byte_done;             // Has the current UART word been successfully transferred
+    bool upgrade_in_progress;   // True if UART firmware transfer from the other box is in progress
+
+    /* Legacy USB MSC UF2 upload state (owned by Core 0) */
+    uint32_t msc_checksum;      // Running CRC32 for MSC UF2 upload
+    uint32_t msc_next_block;    // Next expected sequential UF2 blockNo
+    uint64_t msc_last_write_us; // Timestamp of last accepted UF2 block write
+    bool msc_in_progress;       // True if MSC UF2 upload is in progress
+    bool msc_flash_written;     // True once at least one flash page was written by MSC
 } fw_upgrade_state_t;
 
 typedef struct {
@@ -130,6 +143,7 @@ typedef struct {
 
     /* Firmware */
     fw_upgrade_state_t fw;           // State of the firmware upgrader
+    spin_lock_t *fw_lock;            // Coordinates UART vs MSC firmware upgrade state across cores
     firmware_metadata_t _running_fw; // RAM copy of running fw metadata
     bool reboot_requested;           // If set, stop updating watchdog
     uint64_t config_mode_timer;      // Counts how long are we to remain in config mode

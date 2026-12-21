@@ -237,6 +237,10 @@ void initial_setup(device_t *state) {
     /* Initialize UART queue */
     queue_init(&state->uart_tx_queue, sizeof(uart_packet_t), UART_QUEUE_LENGTH);
 
+    /* Claim spinlock coordinating Core 0 MSC and Core 1 UART firmware upgrades */
+    int fw_lock_num = spin_lock_claim_unused(true);
+    state->fw_lock  = spin_lock_init((uint)fw_lock_num);
+
     /* Apply the configured default for gaming mode (relative mode + switching lock) */
     state->gaming_mode = state->config.gaming_mode_default;
 
