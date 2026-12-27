@@ -16,4 +16,4 @@ with open(elf_filename, 'r+b') as f:
     crc32_value = binascii.crc32(data) & 0xFFFFFFFF
 
 with open(output_filename, 'wb') as f:
-    f.write(struct.pack('<IHI', MAGIC_VALUE, int(version), crc32_value))
+    f.write(struct.pack('<IHHI', MAGIC_VALUE, int(version), 0, crc32_value))

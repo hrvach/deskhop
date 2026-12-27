@@ -10,6 +10,7 @@
  */
 
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <hardware/flash.h>
 
@@ -20,8 +21,14 @@
 typedef struct {
     uint32_t magic;
     uint16_t version;
+    uint16_t reserved;
     uint32_t checksum;
 } firmware_metadata_t;
+
+_Static_assert(sizeof(firmware_metadata_t) == 12,
+               "firmware_metadata_t must match misc/crc32.py <IHHI layout");
+_Static_assert(offsetof(firmware_metadata_t, checksum) == 8,
+               "firmware_metadata_t.checksum must be at byte offset 8");
 
 extern firmware_metadata_t _firmware_metadata;
 #define FIRMWARE_METADATA_MAGIC   0xf00d
