@@ -18,7 +18,6 @@ set(PICO_BOARD "pico")
 set(PICO_SDK_FETCH_FROM_GIT off)
 set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/pico-sdk)
 set(SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src)
-add_compile_definitions(PICO_XOSC_STARTUP_DELAY_MULTIPLIER=64) # Give XOSC more startup time for cold boot
 include(${PICO_SDK_PATH}/pico_sdk_import.cmake)
 
 ## Project Setup
@@ -116,6 +115,9 @@ target_compile_definitions(${binary}
     PIO_USB_USE_TINYUSB=${PIO_USE_TINYUSB}
     PIO_USB_DP_PIN_DEFAULT=${DP_PIN_DEFAULT}
     __disk_file_path__="${DISK_BIN}"
+
+    # Give the crystal more startup time (32 ms) during cold boot
+    PICO_XOSC_STARTUP_DELAY_MULTIPLIER=32
 )
 
 ## Support building a debug version
