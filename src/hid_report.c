@@ -100,15 +100,11 @@ static bool is_nkro_key_field(const report_val_t *value)
     if (value->usage_max <= value->usage_min)
         return false;
     
-    /* Every key bit must have a corresponding usage. */
-    if (usage_count < key_bits)
-        return false;
-
     /* The happy path - exactly one key usage per bit. */
     if (usage_count == key_bits)
         return true;
 
-    /* Tolerate extra declared usages only for plausible NKRO fields. */
+    /* Tolerate extra usages or extra bits only for plausible NKRO fields. */
     return key_bits >= NKRO_MIN_BITS;
 }
 
@@ -134,7 +130,7 @@ static void store_nkro_block(
     if (value->data_type != VARIABLE)
         return;
 
-    /* An NKRO bitmap must contain one consecutive usage for every bit. */
+    /* An NKRO bitmap must contain consecutive usages, one for each key bit. */
     if (!is_nkro_key_field(value))
         return;
 
@@ -308,7 +304,10 @@ int32_t extract_bit_variable(
     const nkro_block_t *block, const uint8_t *raw_report, int report_length, uint8_t *dst, int max_keys) {
     int key_count = 0;
 
-    for (int block_bit = 0; block_bit < block->size_bits && key_count < max_keys; block_bit++) {
+    /* Bits left without a usage are just padding */
+    int key_bits = TU_MIN(block->size_bits, block->usage_max - block->usage_min + 1);
+
+    for (int block_bit = 0; block_bit < key_bits && key_count < max_keys; block_bit++) {
         int report_bit  = block->offset_bits + block_bit;
         int byte_index  = report_bit >> 3;
         int bit_index   = report_bit & 0b111;
