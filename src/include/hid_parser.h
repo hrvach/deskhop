@@ -19,7 +19,7 @@
 
 #define HID_DEFAULT_NUM_COLLECTIONS 16
 #define HID_MAX_USAGES              128
-#define MAX_CC_BUTTONS              16
+#define MAX_CC_BUTTONS              24
 #define MAX_DEVICES                 4
 #define MAX_INTERFACES              12  /* Per device; allows for complex devices like QMK */
 #define MAX_KEYS                    32
