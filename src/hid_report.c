@@ -40,6 +40,10 @@ int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
     /* Apply the mask to retain only the desired number of bits */
     result = result & mask;
 
+    /* Buttons are not a number, so they can't be negative */
+    if (val->usage_page == HID_USAGE_PAGE_BUTTON)
+        return result;
+
     /* Special case if our result is negative.
        Check if the most significant bit of 'val' is set */
     if (result & ((mask >> 1) + 1)) {
