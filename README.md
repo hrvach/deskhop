@@ -291,32 +291,15 @@ Starting with fw 0.6, an improved configuration mode is introduced. To configure
 <details closed>
   <summary>Linux doesn't see device? Click here.</summary>
 
-**Q**: Chromium on Linux doesn't work (or keypresses wake a closed laptop lid behind a USB dock/monitor hub).
+**Q**: Chromium on Linux doesn't work.
 
-**A**: Install a udev rule (e.g. `/etc/udev/rules.d/70-deskhop.rules`, then run `sudo udevadm control --reload-rules && sudo udevadm trigger`) to grant your active desktop seat access **only** to DeskHop's Vendor HID configuration interface (`Interface 02`, keeping keyboard/mouse Interfaces `00` and `01` `0600 root:root` so unprivileged processes cannot sniff keystrokes). Note that configuration mode enumerates with VID/PID `2e8a:107c` (while normal mode uses `1209:c000`), and `TAG+="uaccess"` requires a rule numbered before `73-seat-late.rules`:
+**A**: You probably need to tweak /dev permissions by creating a udev rules file, like so:
 
-```udev
-ACTION=="remove", GOTO="deskhop_end"
+/etc/udev/rules.d/70-deskhop.rules
 
-# DeskHop is always an external USB KVM switch. Override systemd's 65-integration.rules,
-# which can misclassify USB devices behind nested dock/monitor hubs (with a fixed internal
-# sub-hub) as ID_INTEGRATION=internal, causing libinput >= 1.32 to pair DeskHop's keyboard
-# with a laptop lid switch and synthesize spurious lid-open events on keypress.
-SUBSYSTEM=="input", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="c000", ENV{ID_INTEGRATION}="external"
-SUBSYSTEM=="input", SUBSYSTEMS=="usb", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="107c", ENV{ID_INTEGRATION}="external"
-
-SUBSYSTEM!="hidraw", GOTO="deskhop_end"
-
-ATTRS{idVendor}=="1209", ATTRS{idProduct}=="c000", IMPORT{builtin}="usb_id"
-ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="107c", IMPORT{builtin}="usb_id"
-
-# Grant active local seat user access ONLY to Interface 02 (Interfaces 00 & 01 remain 0600 root:root).
-ENV{ID_VENDOR_ID}=="1209", ENV{ID_MODEL_ID}=="c000", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
-ENV{ID_VENDOR_ID}=="2e8a", ENV{ID_MODEL_ID}=="107c", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
-
-LABEL="deskhop_end"
+```plain
+KERNEL=="hidraw*", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="107c", TAG+="uaccess"
 ```
-
 </details><br />
 
 **Q**: Why not simply create a nice online web page like Via instead of dealing with this weird USB drive thing?
