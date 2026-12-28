@@ -25,6 +25,14 @@
 
 #define UNUSED_PARAMETER(x) (void)x
 
+// Longest gap between received bytes. One low-speed byte takes 5.3 us, 6.7 us
+// at most with bit stuffing.
+#define RX_TIMEOUT_US 10
+
+// Receive loop limit in polls, roughly 30 us at 120 MHz. Reading the timer
+// there is too slow and loses the end of packets.
+#define RX_IDLE_LIMIT 240
+
 usb_device_t pio_usb_device[PIO_USB_DEVICE_CNT];
 pio_port_t pio_port[1];
 root_port_t pio_usb_root_port[PIO_USB_ROOT_PORT_CNT];
@@ -136,7 +144,10 @@ uint8_t __no_inline_not_in_flash_func(pio_usb_bus_wait_handshake)(pio_port_t* pp
   }
 
   if (t > 0) {
-    while ((pp->pio_usb_rx->irq & IRQ_RX_COMP_MASK) == 0) {
+    // Don't wait forever, an unplugged device never sends EOP
+    uint32_t start = time_us_32();
+    while ((pp->pio_usb_rx->irq & IRQ_RX_COMP_MASK) == 0 &&
+           time_us_32() - start <= RX_TIMEOUT_US) {
       continue;
     }
   }
@@ -170,9 +181,15 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
   // timing critical start
   if (t > 0) {
     if (handshake == USB_PID_ACK) {
-      while ((pp->pio_usb_rx->irq & IRQ_RX_COMP_MASK) == 0) {
+      uint16_t idle = 0;
+      while (true) {
+        // Sample EOP before the FIFO, a last byte can arrive together with it
+        bool const eop = pp->pio_usb_rx->irq & IRQ_RX_COMP_MASK;
         if (pio_sm_get_rx_fifo_level(pp->pio_usb_rx, pp->sm_rx)) {
           uint8_t data = pio_sm_get(pp->pio_usb_rx, pp->sm_rx) >> 24;
+          if (idx >= sizeof(pp->usb_rx_buffer)) {
+            return -1; // longer than any valid packet
+          }
           crc_prev2 = crc_prev;
           crc_prev = crc;
           crc = update_usb_crc16(crc, data);
@@ -180,6 +197,11 @@ int __no_inline_not_in_flash_func(pio_usb_bus_receive_packet_and_handshake)(
           crc_receive = (crc_receive >> 8) | (data << 8);
           crc_receive_inverse = crc_receive ^ 0xffff;
           crc_match = (crc_receive_inverse == crc_prev2);
+          idle = 0;
+        } else if (eop) {
+          break;
+        } else if (++idle > RX_IDLE_LIMIT) {
+          return -1; // no EOP, device is probably unplugged
         }
       }
 
