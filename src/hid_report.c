@@ -186,6 +186,10 @@ void handle_buttons(report_val_t *src, report_val_t *dst, hid_interface_t *iface
         return;
     }
 
+    /* Some mice declare extra buttons in a second field, don't let it replace the main ones */
+    if (iface->mouse.is_found && iface->mouse.buttons.report_id == src->report_id)
+        return;
+
     iface->mouse.buttons = *src;
 
     /* We found a mouse on this interface. */
