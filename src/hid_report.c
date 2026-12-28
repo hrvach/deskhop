@@ -22,11 +22,11 @@ int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
     /* Calculate the byte offset in the array */
     uint16_t byte_offset = val->offset >> 3;
 
-    if (byte_offset >= len)
+    if (val->size == 0 || byte_offset >= len)
         return 0;
 
     /* Create a mask for the specified number of bits */
-    uint32_t mask = (1u << val->size) - 1;
+    uint32_t mask = TU_GENMASK(val->size - 1, 0);
 
     /* Initialize the result value with the bits from the first byte */
     int32_t result = report[byte_offset] >> offset_in_bits;
@@ -44,7 +44,7 @@ int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
        Check if the most significant bit of 'val' is set */
     if (result & ((mask >> 1) + 1)) {
         /* If it is set, sign-extend 'val' by filling the higher bits with 1s */
-        result |= (0xFFFFFFFFU << val->size);
+        result |= ~mask;
     }
 
     return result;
