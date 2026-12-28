@@ -110,6 +110,13 @@ void handle_local_item(parser_state_t *parser, item_t *item) {
         instead of doing switch and 16 cases */
     parser->locals[item->hdr.tag] = *item;
 
+    if (item->hdr.tag == RI_LOCAL_USAGE_MAX && parser->usage_range_count < MAX_USAGE_RANGES) {
+        parser->usage_ranges[parser->usage_range_count++] = (usage_range_t){
+            .min = parser->locals[RI_LOCAL_USAGE_MIN].val,
+            .max = item->val,
+        };
+    }
+
     if (item->hdr.tag == RI_LOCAL_USAGE) {
         if(IS_BLOCK_END)
             parser->global_usage = item->val;
@@ -119,10 +126,43 @@ void handle_local_item(parser_state_t *parser, item_t *item) {
     }
 }
 
+/* One bitmap can hold several usage ranges, e.g. modifiers and then regular keys.
+   They follow each other in the report, so process them one by one. */
+static void handle_usage_ranges(
+    parser_state_t *parser, item_t *item, uint32_t bits_left, uint32_t *current_offset, hid_interface_t *iface) {
+    report_val_t val = {0};
+
+    for (int i = 0; i < parser->usage_range_count && bits_left > 0; i++) {
+        usage_range_t range = parser->usage_ranges[i];
+        uint32_t size       = TU_MIN((uint32_t)(range.max - range.min + 1), bits_left);
+
+        parser->locals[RI_LOCAL_USAGE_MIN].val = range.min;
+        parser->locals[RI_LOCAL_USAGE_MAX].val = range.max;
+
+        store_element(parser, &val, range.min, item->val, size, iface);
+        extract_data(iface, &val);
+
+        *current_offset += size;
+        bits_left -= size;
+    }
+
+    /* Bits left without a usage are just padding */
+    *current_offset += bits_left;
+}
+
 void handle_main_input(parser_state_t *parser, item_t *item, hid_interface_t *iface) {
     uint32_t size  = parser->globals[RI_GLOBAL_REPORT_SIZE].val;
     uint32_t count = parser->globals[RI_GLOBAL_REPORT_COUNT].val;
     report_val_t val = {0};
+
+    uint32_t *current_offset = get_or_create_report_offset(parser, parser->report_id);
+    if (!current_offset)
+        return;
+
+    if (size == 1 && parser->usage_count == 0 && parser->usage_range_count > 1) {
+        handle_usage_ranges(parser, item, count, current_offset, iface);
+        return;
+    }
 
     /* Swap count and size for 1-bit variables, it makes sense to process e.g. NKRO with
        size = 1 and count = 240 in one go instead of doing 240 iterations
@@ -132,10 +172,6 @@ void handle_main_input(parser_state_t *parser, item_t *item, hid_interface_t *if
         size  = count;
         count = 1;
     }
-
-    uint32_t *current_offset = get_or_create_report_offset(parser, parser->report_id);
-    if (!current_offset)
-        return;
 
     for (int i = 0; i < count; i++) {
         store_element(parser, &val, get_usage(parser, i), item->val, size, iface);
@@ -178,7 +214,8 @@ void handle_main_item(parser_state_t *parser, item_t *item, hid_interface_t *ifa
             break;
     }
 
-    parser->usage_count = 0;
+    parser->usage_count       = 0;
+    parser->usage_range_count = 0;
 
     /* Local items do not carry over to the next Main item (HID spec v1.11, section 6.2.2.8) */
     memset(parser->locals, 0, sizeof(parser->locals));

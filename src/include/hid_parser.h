@@ -25,6 +25,7 @@
 #define MAX_KEYS                    32
 #define MAX_NKRO_BLOCKS             4
 #define NKRO_MIN_BITS               32 /* Minimum cumulative bitmap width to treat as NKRO */
+#define MAX_USAGE_RANGES            8
 #define MAX_REPORTS_PER_IFACE       24
 #define REPORT_ID_MAP_SIZE          256
 #define MAX_KEYBOARDS               5
@@ -46,6 +47,12 @@ typedef struct {
     uint8_t report_id;
     uint32_t offset_in_bits;
 } report_offset_map_t;
+
+/* Usage minimum and maximum, declared as a pair */
+typedef struct {
+    uint16_t min;
+    uint16_t max;
+} usage_range_t;
 
 /* Header byte is unpacked to size/type/tag using this struct */
 typedef struct TU_ATTR_PACKED {
@@ -180,6 +187,9 @@ typedef struct {
     uint16_t usages[HID_MAX_USAGES];
     uint16_t *p_usage;
     uint16_t global_usage;
+
+    usage_range_t usage_ranges[MAX_USAGE_RANGES];
+    uint8_t usage_range_count;
 
     collection_t collection;
 
