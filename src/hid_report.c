@@ -366,15 +366,8 @@ int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, 
     if (kb->nkro_count == 0)
         return -1;
 
-    /* Some keyboards split the NKRO bitmap across interfaces and only one of them
-       carries modifiers, so a bitmap without a modifier field is still valid */
-    bool has_modifier = kb->modifier.size != 0;
-
-    /* We expect modifier to be 8 bits long, otherwise we'll fallback to boot mode */
-    if (has_modifier && (kb->modifier.size != MODIFIER_BIT_LENGTH || kb->modifier.offset_idx >= len))
-        return -1;
-
-    if (has_modifier)
+    /* Not every interface has modifiers, some keyboards split their keys across several ifaces */
+    if (kb->modifier.size == MODIFIER_BIT_LENGTH && kb->modifier.offset_idx < len)
         report->modifier = ptr[kb->modifier.offset_idx];
 
     /* Collect keys from every bitmap block until the outgoing 6KRO report is full */
