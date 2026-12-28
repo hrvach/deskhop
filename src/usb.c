@@ -292,6 +292,9 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
     } else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
         /* Mouse devices */
         device_idx = 1;
+    } else if (dev_addr == global_state.kbd_dev_addr) {
+        /* Another interface of the primary keyboard, don't overwrite its state in slot 0 */
+        device_idx = (MAX_DEVICES - 2);
     } else {
         /* Other devices */
         device_idx = (dev_addr - 1) % (MAX_DEVICES - 1);

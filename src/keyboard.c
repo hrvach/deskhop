@@ -206,7 +206,7 @@ void combine_kbd_states(device_t *state, hid_keyboard_report_t *combined_report)
         combined_report->modifier |= state->local_kbd_states[i].modifier;
         add_keys(combined_report, &state->local_kbd_states[i]);
     }
-    
+
     /* Add remote keyboard */
     combined_report->modifier |= state->remote_kbd_state.modifier;
     add_keys(combined_report, &state->remote_kbd_state);
@@ -301,6 +301,7 @@ void send_system_control(uint8_t *raw_report, device_t *state) {
 
 void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_interface_t *iface) {
     hid_keyboard_report_t new_report = {0};
+    hid_keyboard_report_t combined   = {0};
     device_t *state                  = &global_state;
     hotkey_combo_t *hotkey           = NULL;
 
@@ -316,8 +317,9 @@ void process_keyboard_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
     /* Update the keyboard state for this device */
     update_kbd_state(state, &new_report, itf);
 
-    /* Check if any hotkey was pressed */
-    hotkey = check_all_hotkeys(&new_report, state);
+    /* Check if any hotkey was pressed, its keys can come from different interfaces */
+    combine_kbd_states(state, &combined);
+    hotkey = check_all_hotkeys(&combined, state);
 
     /* ... and take appropriate action */
     if (hotkey != NULL) {
