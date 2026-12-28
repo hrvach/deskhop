@@ -400,8 +400,9 @@ void process_mouse_queue_task(device_t *state) {
     if (tud_suspended())
         tud_remote_wakeup();
 
-    /* If it's not ready, we'll try on the next pass */
-    if (!tud_hid_n_ready(ITF_NUM_HID))
+    /* Check readiness of the actual endpoint we will transmit on (ITF 0 = abs, ITF 1 = rel) */
+    uint8_t target_itf = (report.mode == RELATIVE) ? ITF_NUM_HID_REL_M : ITF_NUM_HID;
+    if (!tud_hid_n_ready(target_itf))
         return;
 
     /* If the interface is configured as a keyboard in boot protocol, discard mouse data. */

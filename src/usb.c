@@ -94,8 +94,11 @@ void tud_hid_set_report_cb(uint8_t instance,
         if (!global_state.config_mode_active)
             return;
 
-        /* We insist on a fixed size packet. No overflows. */
+        /* We insist on a fixed size packet with valid preamble. No overflows. */
         if (bufsize != RAW_PACKET_LENGTH)
+            return;
+
+        if (buffer[0] != START1 || buffer[1] != START2)
             return;
 
         uart_packet_t *packet = (uart_packet_t *) (buffer + START_LENGTH);
@@ -105,6 +108,7 @@ void tud_hid_set_report_cb(uint8_t instance,
             return;
 
         process_packet(packet, &global_state);
+        return;
     }
 
     /* LED reports use REPORT_ID_KEYBOARD, or 0 in boot protocol (no report ID byte). */
