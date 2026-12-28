@@ -105,24 +105,38 @@ void handle_global_item(parser_state_t *parser, item_t *item) {
     parser->globals[item->hdr.tag] = *item;
 }
 
+static void add_usage(parser_state_t *parser, uint16_t usage) {
+    if (parser->p_usage + parser->usage_count + 1 < parser->usages + HID_MAX_USAGES)
+        *(parser->p_usage + parser->usage_count++) = usage;
+}
+
 void handle_local_item(parser_state_t *parser, item_t *item) {
+    uint32_t usage_page = parser->globals[RI_GLOBAL_USAGE_PAGE].val;
+    uint32_t usage_min  = parser->locals[RI_LOCAL_USAGE_MIN].val;
+
     /* There are just 16 possible tags, store any one that comes along to an array
         instead of doing switch and 16 cases */
     parser->locals[item->hdr.tag] = *item;
 
     if (item->hdr.tag == RI_LOCAL_USAGE_MAX && parser->usage_range_count < MAX_USAGE_RANGES) {
         parser->usage_ranges[parser->usage_range_count++] = (usage_range_t){
-            .min = parser->locals[RI_LOCAL_USAGE_MIN].val,
+            .min = usage_min,
             .max = item->val,
         };
+    }
+
+    /* A short range of media keys is the same as listing them one by one */
+    if (item->hdr.tag == RI_LOCAL_USAGE_MAX && usage_page == HID_USAGE_PAGE_CONSUMER) {
+        for (uint32_t usage = usage_min; usage <= item->val && item->val - usage_min < MAX_CC_BUTTONS; usage++)
+            add_usage(parser, usage);
     }
 
     if (item->hdr.tag == RI_LOCAL_USAGE) {
         if(IS_BLOCK_END)
             parser->global_usage = item->val;
 
-        else if (parser->p_usage + parser->usage_count + 1 < parser->usages + HID_MAX_USAGES)
-            *(parser->p_usage + parser->usage_count++) = item->val;
+        else
+            add_usage(parser, item->val);
     }
 }
 
