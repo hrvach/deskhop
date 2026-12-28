@@ -331,52 +331,28 @@ int32_t _extract_kbd_boot(uint8_t *raw_report, int len, hid_keyboard_report_t *r
     if (len == KBD_REPORT_LENGTH + 1)
         src++;
 
-    memcpy(report, src, KBD_REPORT_LENGTH);
+    memcpy(report, src, TU_MIN(len, KBD_REPORT_LENGTH));
     return KBD_REPORT_LENGTH;
 }
 
-int32_t _extract_kbd_other(uint8_t *raw_report, int len, hid_interface_t *iface, hid_keyboard_report_t *report) {
-    keyboard_t *kb = get_keyboard(iface, raw_report[0]);
-    uint8_t *src = raw_report;
-
-    if (iface->uses_report_id)
-        src++;
-
-    if (kb->modifier.offset_idx >= len - 1)
-        return -1;
-
-    report->modifier = src[kb->modifier.offset_idx];
-
-    for (int i=0, j=0; i < TU_MIN(len - 1, MAX_KEYS) && j < KEYS_IN_USB_REPORT; i++) {
-        if(kb->key_array[i])
-            report->keycode[j++] = src[i];
-    }
-
-    return KBD_REPORT_LENGTH;
-}
-
-int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, hid_keyboard_report_t *report) {
-    keyboard_t *kb = get_keyboard(iface, raw_report[0]);
-    uint8_t *ptr = raw_report;
+int32_t _extract_kbd_other(uint8_t *raw_report, int len, keyboard_t *keyboard, hid_keyboard_report_t *report) {
     int key_count = 0;
 
-    /* Skip report ID */
-    if (iface->uses_report_id) {
-        ptr++;
-        len--;
+    for (int i = 0; i < TU_MIN(len, MAX_KEYS) && key_count < KEYS_IN_USB_REPORT; i++) {
+        if (keyboard->key_array[i])
+            report->keycode[key_count++] = raw_report[i];
     }
 
-    if (kb->nkro_count == 0)
-        return -1;
+    return key_count;
+}
 
-    /* Not every interface has modifiers, some keyboards split their keys across several ifaces */
-    if (kb->modifier.size == MODIFIER_BIT_LENGTH && kb->modifier.offset_idx < len)
-        report->modifier = ptr[kb->modifier.offset_idx];
+int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, keyboard_t *keyboard, hid_keyboard_report_t *report) {
+    int key_count = 0;
 
     /* Collect keys from every bitmap block until the outgoing 6KRO report is full */
-    for (int i = 0; i < kb->nkro_count && key_count < KEYS_IN_USB_REPORT; i++) {
+    for (int i = 0; i < keyboard->nkro_count && key_count < KEYS_IN_USB_REPORT; i++) {
         key_count += extract_bit_variable(
-            &kb->nkro[i], ptr, len, &report->keycode[key_count], KEYS_IN_USB_REPORT - key_count);
+            &keyboard->nkro[i], raw_report, len, &report->keycode[key_count], KEYS_IN_USB_REPORT - key_count);
     }
 
     return key_count;
@@ -385,6 +361,7 @@ int32_t _extract_kbd_nkro(uint8_t *raw_report, int len, hid_interface_t *iface, 
 int32_t extract_kbd_data(
     uint8_t *raw_report, int len, uint8_t itf, hid_interface_t *iface, hid_keyboard_report_t *report) {
     keyboard_t *keyboard = get_keyboard(iface, raw_report[0]);
+    int key_count = 0;
 
     /* Clear the report to start fresh */
     memset(report, 0, KBD_REPORT_LENGTH);
@@ -393,18 +370,26 @@ int32_t extract_kbd_data(
     if (iface->protocol == HID_PROTOCOL_BOOT)
         return _extract_kbd_boot(raw_report, len, report);
 
-    /* NKRO is a special case. If the bitmap has no keys, they might be in a regular key list. */
-    if (keyboard->is_nkro) {
-        int32_t ret = _extract_kbd_nkro(raw_report, len, iface, report);
-        if (ret > 0)
-            return ret;
-        memset(report, 0, KBD_REPORT_LENGTH);
-    }
-
     /* If we're getting 8 bytes of report, it's safe to assume standard modifier + reserved + keys */
-    if (!iface->uses_report_id && (len == KBD_REPORT_LENGTH || len == KBD_REPORT_LENGTH + 1))
+    if (!keyboard->is_nkro && !iface->uses_report_id && (len == KBD_REPORT_LENGTH || len == KBD_REPORT_LENGTH + 1))
         return _extract_kbd_boot(raw_report, len, report);
 
-    /* This is something completely different, look at the report  */
-    return _extract_kbd_other(raw_report, len, iface, report);
+    /* Skip report ID */
+    if (iface->uses_report_id) {
+        raw_report++;
+        len--;
+    }
+
+    /* Not every interface has modifiers, some keyboards split their keys across several ifaces */
+    if (keyboard->modifier.size == MODIFIER_BIT_LENGTH && keyboard->modifier.offset_idx < len)
+        report->modifier = raw_report[keyboard->modifier.offset_idx];
+
+    if (keyboard->is_nkro)
+        key_count = _extract_kbd_nkro(raw_report, len, keyboard, report);
+
+    /* If the bitmap has no keys, they might be in a regular key list */
+    if (key_count == 0)
+        key_count = _extract_kbd_other(raw_report, len, keyboard, report);
+
+    return key_count;
 }
