@@ -394,10 +394,10 @@ int32_t extract_kbd_data(
     if (iface->protocol == HID_PROTOCOL_BOOT)
         return _extract_kbd_boot(raw_report, len, report);
 
-    /* NKRO is a special case. If extraction fails, fall through to other extractors. */
+    /* NKRO is a special case. If the bitmap has no keys, they might be in a regular key list. */
     if (keyboard->is_nkro) {
         int32_t ret = _extract_kbd_nkro(raw_report, len, iface, report);
-        if (ret >= 0)
+        if (ret > 0)
             return ret;
         memset(report, 0, KBD_REPORT_LENGTH);
     }
