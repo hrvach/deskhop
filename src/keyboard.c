@@ -353,7 +353,7 @@ void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
     keyboard_t *keyboard = get_keyboard(iface, raw_report[0]);
 
     /* If consumer control is variable, read the values from cc_array and send as array. */
-    if (iface->consumer.is_variable) {
+    if (keyboard->cc_is_variable) {
         for (int i = 0; i < MAX_CC_BUTTONS && i < 8 * data_len; i++) {
             int bit_idx = i % 8;
             int byte_idx = i >> 3;
@@ -407,8 +407,7 @@ keyboard_t *get_keyboard(hid_interface_t *iface, uint8_t report_id) {
     return &iface->keyboards[PRIMARY_KEYBOARD];
 }
 
-/* Parse-time counterpart: return the next free slot for an unseen report ID. The caller
-    commits that slot by increasing num_keyboards after processing a descriptor value. */
+/* Parse-time counterpart: an unseen report ID claims the next free slot. */
 keyboard_t *get_or_add_keyboard(hid_interface_t *iface, uint8_t report_id) {
     if (!iface->uses_report_id)
         return &iface->keyboards[PRIMARY_KEYBOARD];
@@ -421,7 +420,7 @@ keyboard_t *get_or_add_keyboard(hid_interface_t *iface, uint8_t report_id) {
     if (iface->num_keyboards >= MAX_KEYBOARDS)
         return &iface->keyboards[PRIMARY_KEYBOARD];
 
-    keyboard_t *kb = &iface->keyboards[iface->num_keyboards];
+    keyboard_t *kb = &iface->keyboards[iface->num_keyboards++];
 
     kb->report_id      = report_id;
     kb->uses_report_id = true;

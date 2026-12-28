@@ -52,7 +52,7 @@ int32_t get_report_value(uint8_t *report, int len, report_val_t *val) {
 
 /* After processing the descriptor, assign the values so we can later use them to interpret reports */
 void handle_consumer_control_values(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
-    keyboard_t *keyboard = get_keyboard(iface, src->report_id);
+    keyboard_t *keyboard = get_or_add_keyboard(iface, src->report_id);
 
     if (src->offset >= MAX_CC_BUTTONS) {
         return;
@@ -60,10 +60,8 @@ void handle_consumer_control_values(report_val_t *src, report_val_t *dst, hid_in
 
     if (src->data_type == VARIABLE) {
         keyboard->cc_array[src->offset] = src->usage;
-        iface->consumer.is_variable = true;
+        keyboard->cc_is_variable = true;
     }
-
-    iface->consumer.is_array |= (src->data_type == ARRAY);
 }
 
 /* After processing the descriptor, assign the values so we can later use them to interpret reports */
@@ -150,16 +148,12 @@ static void store_nkro_block(
 
 /* Store descriptor values so they can later be used to interpret reports. */
 void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
-    /* Parse time: an unseen report ID claims its own keyboard_t. */
-    keyboard_t *keyboard = get_or_add_keyboard(iface, src->report_id);
-
     /* Constants are normally used for padding, so skip'em */
     if (src->item_type == CONSTANT)
         return;
 
-    /* Prevent overwriting more memory than we have */
-    if (iface->num_keyboards >= MAX_KEYBOARDS)
-        return;
+    /* Parse time: an unseen report ID claims its own keyboard_t. */
+    keyboard_t *keyboard = get_or_add_keyboard(iface, src->report_id);
 
     bool is_modifier = is_modifier_descriptor(src);
 
@@ -167,12 +161,6 @@ void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid
 
     store_key_field(keyboard, src);
     store_nkro_block(keyboard, src, is_modifier);
-
-    /* We found a keyboard on this interface for a specific report id. */
-    if (!keyboard->is_found) {
-        keyboard->is_found = true;
-        iface->num_keyboards++;
-    }
 }
 
 void handle_buttons(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {

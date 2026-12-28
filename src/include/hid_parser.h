@@ -156,8 +156,8 @@ typedef struct {
     uint16_t nkro_bit_count; /* Total bits across all bitmap blocks */
 
     bool uses_report_id;
-    bool is_found;
     bool is_nkro;
+    bool cc_is_variable; /* Each media key has its own bit in this report */
 } keyboard_t;
 
 typedef struct {
