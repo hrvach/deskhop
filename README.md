@@ -293,14 +293,13 @@ Starting with fw 0.6, an improved configuration mode is introduced. To configure
 
 **Q**: Chromium on Linux doesn't work.
 
-**A**: You probably need to tweak /dev permissions or create a corresponding udev rules file and make sure your user is in the right group, like so:
+**A**: You probably need to tweak /dev permissions by creating a udev rules file, like so:
 
-/etc/udev/rules.d/99-deskhop.rules
+/etc/udev/rules.d/70-deskhop.rules
 
 ```plain
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="c000", GROUP="plugdev", MODE="0660"
+KERNEL=="hidraw*", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="107c", TAG+="uaccess"
 ```
-
 </details><br />
 
 **Q**: Why not simply create a nice online web page like Via instead of dealing with this weird USB drive thing?
