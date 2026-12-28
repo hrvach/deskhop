@@ -240,6 +240,11 @@ void parse_report_descriptor(hid_interface_t *iface,
 
     while (desc_len > 0) {
         item.hdr = *(header_t *)report++;
+
+        /* The last item is cut off, don't read past the end of the descriptor */
+        if (SIZE_LOOKUP[item.hdr.size] >= desc_len)
+            break;
+
         item.val = get_descriptor_value(report, item.hdr.size);
 
         switch (item.hdr.type) {
