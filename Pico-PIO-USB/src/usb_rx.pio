@@ -46,6 +46,7 @@ pin_still_high:
 ; Jump to here on rising edge
 pin_went_high:
     mov isr, null [1]
+    in pins, 1                  ; Capture the pin to check eop.
     irq DECODER_TRIGGER            ; Trigger NRZI decoder
     jmp pin pin_still_high
     jmp pin_went_low            ; To adjust interval of decoder trigger, jump to pin_went_low (not pin_low)
