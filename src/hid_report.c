@@ -339,8 +339,16 @@ int32_t _extract_kbd_other(uint8_t *raw_report, int len, keyboard_t *keyboard, h
     int key_count = 0;
 
     for (int i = 0; i < TU_MIN(len, MAX_KEYS) && key_count < KEYS_IN_USB_REPORT; i++) {
-        if (keyboard->key_array[i])
-            report->keycode[key_count++] = raw_report[i];
+        uint8_t key = raw_report[i];
+
+        if (!keyboard->key_array[i])
+            continue;
+
+        /* Some keyboards have no modifier byte and send modifiers in the list, like any other key */
+        if (key >= HID_KEY_CONTROL_LEFT && key <= HID_KEY_GUI_RIGHT)
+            report->modifier |= 1 << (key - HID_KEY_CONTROL_LEFT);
+        else
+            report->keycode[key_count++] = key;
     }
 
     return key_count;
