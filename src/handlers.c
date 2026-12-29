@@ -325,14 +325,16 @@ void handle_api_read_all_msg(uart_packet_t *packet, device_t *state) {
 
 /* Process request packet and create a response */
 void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
-    uint32_t address = packet->data32[0];
+    uint32_t address;
+    memcpy(&address, packet->data, sizeof(address));
 
-    if (address >= STAGING_IMAGE_SIZE)
+    if ((address & 3u) != 0 || address > STAGING_IMAGE_SIZE - sizeof(uint32_t))
         return;
 
     /* Add requested data to bytes 4-7 in the packet and return it with a different type */
-    uint32_t data = *(uint32_t *)&ADDR_FW_RUNNING[address];
-    packet->data32[1] = data;
+    uint32_t data;
+    memcpy(&data, &ADDR_FW_RUNNING[address], sizeof(uint32_t));
+    memcpy(&packet->data[4], &data, sizeof(data));
 
     queue_packet(packet->data, RESPONSE_BYTE_MSG, PACKET_DATA_LENGTH);
 }
@@ -340,26 +342,30 @@ void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
 /* Process response message following a request we sent to read a byte */
 /* state->page_offset and state->page_number are kept locally and compared to returned values */
 void handle_response_byte_msg(uart_packet_t *packet, device_t *state) {
-    uint16_t offset = packet->data[0];
-    uint32_t address = packet->data32[0];
+    uint32_t address;
+    memcpy(&address, packet->data, sizeof(address));
 
     if (address != state->fw.address) {
         state->fw.upgrade_in_progress = false;
         state->fw.address = 0;
         return;
     }
-    else {
-        /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
-        if((address & 0xfff) == 0x000)
-            toggle_led();
-    }
+
+    if ((address & 3u) != 0 || address > STAGING_IMAGE_SIZE - sizeof(uint32_t))
+        return;
+
+    /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
+    if ((address & 0xfffu) == 0x000u)
+        toggle_led();
+
+    uint16_t offset = (uint16_t)(address & 0xFFu);
 
     /* Update checksum as we receive each byte */
     if (address < STAGING_IMAGE_SIZE - FLASH_SECTOR_SIZE)
-        for (int i=0; i<4; i++)
+        for (int i = 0; i < 4; i++)
             state->fw.checksum = crc32_iter(state->fw.checksum, packet->data[4 + i]);
 
-    memcpy(state->page_buffer + offset, &packet->data32[1], sizeof(uint32_t));
+    memcpy(state->page_buffer + offset, &packet->data[4], sizeof(uint32_t));
 
     /* Neeeeeeext byte, please! */
     state->fw.address += sizeof(uint32_t);
