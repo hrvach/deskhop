@@ -211,6 +211,10 @@ void initial_setup(device_t *state) {
     /* PIO USB requires a clock multiple of 12 MHz, setting to 120 MHz */
     set_sys_clock_khz(120000, true);
 
+    /* The USB host timer runs on this core and must send each ACK in time,
+       so don't make it wait for RAM while the other core or DMA use it */
+    bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_PROC0_BITS;
+
     /* Search the persistent storage sector in flash for valid config or use defaults */
     load_config(state);
 

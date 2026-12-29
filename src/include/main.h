@@ -47,6 +47,7 @@
 #include "watchdog.h"
 
 
+#include <hardware/structs/bus_ctrl.h>
 #include <hardware/structs/ioqspi.h>
 #include <hardware/structs/sio.h>
 #include <hardware/dma.h>
