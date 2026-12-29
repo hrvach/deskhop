@@ -348,7 +348,6 @@ void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
 
     uint8_t *data = raw_report + iface->uses_report_id;
     uint8_t new_report[CONSUMER_CONTROL_LENGTH] = {0};
-    uint16_t *report_ptr = (uint16_t *)new_report;
     device_t *state = &global_state;
     keyboard_t *keyboard = get_keyboard(iface, raw_report[0]);
 
@@ -359,7 +358,8 @@ void process_consumer_report(uint8_t *raw_report, int length, uint8_t itf, hid_i
             int byte_idx = i >> 3;
 
             if ((data[byte_idx] >> bit_idx) & 1) {
-                report_ptr[0] = keyboard->cc_array[i];
+                uint16_t usage = keyboard->cc_array[i];
+                memcpy(new_report, &usage, sizeof(usage));
             }
         }
     }
