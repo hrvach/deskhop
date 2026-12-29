@@ -169,24 +169,52 @@ void tud_cdc_rx_cb(uint8_t itf) {
  * ================================================== */
 
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
-    uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
-
-    if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
+    if (dev_addr == 0 || dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
+
+    uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
 
-    switch (itf_protocol) {
-        case HID_ITF_PROTOCOL_KEYBOARD:
+    bool had_kbd   = (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) || (iface->num_keyboards > 0);
+    bool had_mouse = (itf_protocol == HID_ITF_PROTOCOL_MOUSE) || iface->mouse.is_found;
+
+    if (had_kbd) {
+        if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD ||
+            (dev_addr == global_state.kbd_dev_addr && instance == global_state.kbd_instance)) {
             global_state.keyboard_connected = false;
+        }
 
-            /* Clear local keyboard state so unplugging doesn't leave keys stuck */
-            memset(&global_state.local_kbd_states, 0, sizeof(global_state.local_kbd_states));
-            break;
+        /* Clear local keyboard state and emit a release report to the active output
+           so unplugging a keyboard cannot leave keys stuck on either host. */
+        memset(&global_state.local_kbd_states, 0, sizeof(global_state.local_kbd_states));
+        global_state.max_kbd_idx = 0;
 
-        case HID_ITF_PROTOCOL_MOUSE:
-            global_state.mouse_connected = false;
-            break;
+        hid_keyboard_report_t empty_report = {0};
+        if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
+            send_key(&empty_report, &global_state);
+        } else {
+            queue_packet((uint8_t *)&empty_report, KEYBOARD_REPORT_MSG, KBD_REPORT_LENGTH);
+        }
+    }
+
+    if (had_mouse) {
+        global_state.mouse_connected = false;
+
+        /* Release any held mouse buttons on the active host before clearing state. */
+        if (global_state.mouse_buttons != 0) {
+            bool rel = global_state.relative_mouse || global_state.gaming_mode;
+            mouse_report_t release_report = {
+                .buttons = 0,
+                .x       = rel ? 0 : global_state.pointer_x,
+                .y       = rel ? 0 : global_state.pointer_y,
+                .wheel   = 0,
+                .pan     = 0,
+                .mode    = rel ? RELATIVE : ABSOLUTE,
+            };
+            global_state.mouse_buttons = 0;
+            output_mouse_report(&release_report, &global_state);
+        }
     }
 
     /* Also clear the interface structure, otherwise plugging something else later
