@@ -119,7 +119,7 @@ typedef struct {
     queue_t mouse_queue;   // Queue that stores mouse reports
     queue_t uart_tx_queue; // Queue that stores outgoing packets
 
-    hid_interface_t iface[MAX_DEVICES][MAX_INTERFACES]; // Store info about HID interfaces
+    hid_interface_t iface[MAX_INTERFACES]; // Store info about HID interfaces
     uart_packet_t in_packet;
 
     /* DMA */

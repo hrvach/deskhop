@@ -21,7 +21,7 @@
 #define HID_MAX_USAGES              128
 #define MAX_CC_BUTTONS              24
 #define MAX_DEVICES                 4
-#define MAX_INTERFACES              12  /* Per device; allows for complex devices like QMK */
+#define MAX_INTERFACES              16  /* For all devices together */
 #define MAX_KEYS                    32
 #define MAX_NKRO_BLOCKS             4
 #define NKRO_MIN_BITS               32 /* Minimum cumulative bitmap width to treat as NKRO */

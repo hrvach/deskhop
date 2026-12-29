@@ -151,7 +151,7 @@ extern int dh_debug_printf(const char *__restrict __format, ...);
 #define CFG_TUH_DEVICE_MAX (CFG_TUH_HUB ? 4 : 1) // Hub typically has 4 ports
 
 // Maximum number of HID instances.
-#define CFG_TUH_HID               3 * CFG_TUH_DEVICE_MAX
+#define CFG_TUH_HID               4 * CFG_TUH_DEVICE_MAX
 
 // HID endpoint buffer sizes (IN and OUT).
 #define CFG_TUH_HID_EPIN_BUFSIZE  64
