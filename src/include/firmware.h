@@ -18,6 +18,7 @@
   *==============================================================================*/
 
  uint32_t calculate_firmware_crc32(void);
+ void     fw_abort_to_bootsel(void);
  void     reboot(void);
  void     write_flash_page(uint32_t, uint8_t *);
 

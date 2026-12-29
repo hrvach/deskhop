@@ -217,9 +217,8 @@ void firmware_upgrade_task(device_t *state) {
         state->fw.checksum = ~state->fw.checksum;
 
         /* Checksum mismatch, we wipe the stage 2 bootloader and rely on ROM recovery */
-        if(calculate_firmware_crc32() != state->fw.checksum) {
-            flash_range_erase((uint32_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
-            reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
+        if (calculate_firmware_crc32() != state->fw.checksum) {
+            fw_abort_to_bootsel();
         }
 
         else {
