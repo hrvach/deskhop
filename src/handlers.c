@@ -325,6 +325,10 @@ void handle_api_read_all_msg(uart_packet_t *packet, device_t *state) {
 
 /* Process request packet and create a response */
 void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
+    /* Compile-time kill-switch: refuse firmware reads over UART when disabled */
+    if (DISABLE_FW_UPGRADE)
+        return;
+
     uint32_t address = packet->data32[0];
 
     if (address >= STAGING_IMAGE_SIZE)
@@ -340,6 +344,9 @@ void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
 /* Process response message following a request we sent to read a byte */
 /* state->page_offset and state->page_number are kept locally and compared to returned values */
 void handle_response_byte_msg(uart_packet_t *packet, device_t *state) {
+    if (DISABLE_FW_UPGRADE)
+        return;
+
     uint16_t offset = packet->data[0];
     uint32_t address = packet->data32[0];
 
