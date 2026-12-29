@@ -171,16 +171,22 @@ uint32_t get_ptr_delta(uint32_t current_pointer, device_t *state) {
     return delta;
 }
 
-void fetch_packet(device_t *state) {
-    uint8_t *dst = (uint8_t *)&state->in_packet;
+void peek_packet(const device_t *state, uart_packet_t *out) {
+    uint8_t *dst = (uint8_t *)out;
+    uint32_t ptr = state->dma_ptr;
 
     for (int i = 0; i < RAW_PACKET_LENGTH; i++) {
         /* Skip the header preamble */
         if (i >= START_LENGTH)
-            dst[i - START_LENGTH] = uart_rxbuf[state->dma_ptr];
+            dst[i - START_LENGTH] = uart_rxbuf[ptr];
 
-        state->dma_ptr = NEXT_RING_IDX(state->dma_ptr);
+        ptr = NEXT_RING_IDX(ptr);
     }
+}
+
+void fetch_packet(device_t *state) {
+    peek_packet(state, &state->in_packet);
+    state->dma_ptr = (state->dma_ptr + RAW_PACKET_LENGTH) & (DMA_RX_BUFFER_SIZE - 1u);
 }
 
 /* Validating any input is mandatory. Only packets of these type are allowed

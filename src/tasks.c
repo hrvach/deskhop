@@ -241,12 +241,20 @@ void packet_receiver_task(device_t *state) {
     /* If we don't have enough characters for a packet, skip loop and return immediately */
     while (delta >= RAW_PACKET_LENGTH) {
         if (is_start_of_packet(state)) {
-            fetch_packet(state);
-            process_packet(&state->in_packet, state);
-            return;
+            uart_packet_t candidate;
+            peek_packet(state, &candidate);
+
+            /* Only consume RAW_PACKET_LENGTH bytes when checksum matches; otherwise
+               advance by 1 so a false 0xAA 0x55 sync inside payload does not eat a real packet. */
+            if (verify_checksum(&candidate)) {
+                state->in_packet = candidate;
+                state->dma_ptr   = (state->dma_ptr + RAW_PACKET_LENGTH) & (DMA_RX_BUFFER_SIZE - 1u);
+                process_packet(&state->in_packet, state);
+                return;
+            }
         }
 
-        /* No packet found, advance to next position and decrement delta */
+        /* No valid packet found, advance by 1 position and decrement delta */
         state->dma_ptr = NEXT_RING_IDX(state->dma_ptr);
         delta--;
     }
