@@ -21,8 +21,7 @@ void output_toggle_hotkey_handler(device_t *state, hid_keyboard_report_t *report
     if (state->switch_lock)
         return;
 
-    state->active_output ^= 1;
-    set_active_output(state, state->active_output);
+    set_active_output(state, state->active_output ^ 1);
 };
 
 void _get_border_position(device_t *state, border_size_t *border) {
@@ -189,7 +188,20 @@ void handle_mouse_abs_uart_msg(uart_packet_t *packet, device_t *state) {
 
 /* Function handles request to switch output  */
 void handle_output_select_msg(uart_packet_t *packet, device_t *state) {
-    state->active_output = packet->data[0];
+    uint8_t new_output = packet->data[0];
+    if (new_output >= NUM_SCREENS)
+        return;
+
+    uint8_t prev_output = state->active_output;
+    if (prev_output != new_output) {
+        state->mouse_buttons  = 0;
+        state->relative_mouse = false;
+        if (prev_output < NUM_SCREENS)
+            state->config.output[prev_output].screen_index = 1;
+        state->config.output[new_output].screen_index = 1;
+    }
+
+    state->active_output = new_output;
     if (state->tud_connected)
         release_all_keys(state);
 
@@ -397,6 +409,18 @@ void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
 
 /* Update output variable, set LED on/off and notify the other board so they are in sync. */
 void set_active_output(device_t *state, uint8_t new_output) {
+    if (new_output >= NUM_SCREENS)
+        return;
+
+    uint8_t prev_output = state->active_output;
+    if (prev_output != new_output) {
+        state->mouse_buttons  = 0;
+        state->relative_mouse = false;
+        if (prev_output < NUM_SCREENS)
+            state->config.output[prev_output].screen_index = 1;
+        state->config.output[new_output].screen_index = 1;
+    }
+
     state->active_output = new_output;
     restore_leds(state);
     send_value(new_output, OUTPUT_SELECT_MSG);
