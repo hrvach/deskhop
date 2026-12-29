@@ -306,15 +306,24 @@ static inline bool extract_value(bool uses_id, int32_t *dst, report_val_t *src, 
 }
 
 void extract_report_values(uint8_t *raw_report, int len, device_t *state, mouse_values_t *values, hid_interface_t *iface) {
+    if (raw_report == NULL || len <= 0) {
+        values->buttons = state->mouse_buttons;
+        return;
+    }
+
     /* Interpret values depending on the current protocol used. */
     if (iface->protocol == HID_PROTOCOL_BOOT) {
-        hid_mouse_report_t *mouse_report = (hid_mouse_report_t *)raw_report;
+        /* Standard boot mouse report requires at least 3 bytes (buttons, x, y); wheel and pan are optional. */
+        if (len < 3) {
+            values->buttons = state->mouse_buttons;
+            return;
+        }
 
-        values->move_x  = mouse_report->x;
-        values->move_y  = mouse_report->y;
-        values->wheel   = mouse_report->wheel;
-        values->pan     = mouse_report->pan;
-        values->buttons = mouse_report->buttons;
+        values->buttons = raw_report[0];
+        values->move_x  = (int8_t)raw_report[1];
+        values->move_y  = (int8_t)raw_report[2];
+        values->wheel   = (len >= 4) ? (int8_t)raw_report[3] : 0;
+        values->pan     = (len >= 5) ? (int8_t)raw_report[4] : 0;
         return;
     }
     mouse_t *mouse = &iface->mouse;
