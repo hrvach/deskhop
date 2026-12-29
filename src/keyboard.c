@@ -96,15 +96,15 @@ hotkey_combo_t hotkeys[] = {
 
     /* Hold down left shift + right shift + F12 + A ==> firmware upgrade mode for board A (kbd) */
     {.modifier       = KEYBOARD_MODIFIER_RIGHTSHIFT | KEYBOARD_MODIFIER_LEFTSHIFT,
-     .keys           = {HID_KEY_A},
-     .key_count      = 1,
+     .keys           = {HID_KEY_F12, HID_KEY_A},
+     .key_count      = 2,
      .acknowledge    = true,
      .action_handler = &fw_upgrade_hotkey_handler_A},
 
     /* Hold down left shift + right shift + F12 + B ==> firmware upgrade mode for board B (mouse) */
     {.modifier       = KEYBOARD_MODIFIER_RIGHTSHIFT | KEYBOARD_MODIFIER_LEFTSHIFT,
-     .keys           = {HID_KEY_B},
-     .key_count      = 1,
+     .keys           = {HID_KEY_F12, HID_KEY_B},
+     .key_count      = 2,
      .acknowledge    = true,
      .action_handler = &fw_upgrade_hotkey_handler_B}};
 
