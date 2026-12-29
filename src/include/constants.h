@@ -51,6 +51,11 @@
 #define MOUSE_BOOT_REPORT_LEN 4
 #define MOUSE_ZOOM_SCALING_FACTOR 2
 #define NUM_SCREENS 2
+#define MIN_MOUSE_SPEED 1
+#define MAX_MOUSE_SPEED 128
+#define MIN_SCREEN_COUNT 1
+#define MAX_SCREEN_COUNT 3
+#define MIN_SCREENSAVER_IDLE_US 60000000ULL // 60 seconds minimum when screensaver is enabled
 
 /*==============================================================================
  *  Utility Macros

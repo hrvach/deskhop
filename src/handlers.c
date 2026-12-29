@@ -34,10 +34,15 @@ void _get_border_position(device_t *state, border_size_t *border) {
 }
 
 void _screensaver_set(device_t *state, uint8_t value) {
-    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT)
+    if (value > MAX_SS_VAL)
+        return;
+
+    if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         state->config.output[BOARD_ROLE].screensaver.mode = value;
-    else
+        sanitize_config(&state->config, -1);
+    } else {
         send_value(value, SCREENSAVER_MSG);
+    }
 };
 
 /* This key combo records switch y top coordinate for different-size monitors  */
@@ -45,6 +50,7 @@ void screen_border_hotkey_handler(device_t *state, hid_keyboard_report_t *report
     border_size_t *border = &state->config.output[state->active_output].border;
     if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         _get_border_position(state, border);
+        sanitize_config(&state->config, -1);
         save_config(state);
     }
 
@@ -232,9 +238,12 @@ void handle_sync_borders_msg(uart_packet_t *packet, device_t *state) {
 
     if (CURRENT_BOARD_IS_ACTIVE_OUTPUT) {
         _get_border_position(state, border);
+        sanitize_config(&state->config, -1);
         queue_packet((uint8_t *)border, SYNC_BORDERS_MSG, sizeof(border_size_t));
-    } else
+    } else {
         memcpy(border, packet->data, sizeof(border_size_t));
+        sanitize_config(&state->config, -1);
+    }
 
     save_config(state);
 }
@@ -252,7 +261,12 @@ void handle_wipe_config_msg(uart_packet_t *packet, device_t *state) {
 
 /* Update screensaver state after received message */
 void handle_screensaver_msg(uart_packet_t *packet, device_t *state) {
-    state->config.output[BOARD_ROLE].screensaver.mode = packet->data[0];
+    uint8_t mode = packet->data[0];
+    if (mode > MAX_SS_VAL)
+        return;
+
+    state->config.output[BOARD_ROLE].screensaver.mode = mode;
+    sanitize_config(&state->config, -1);
 }
 
 /* Process consumer control message */
@@ -270,13 +284,25 @@ void handle_reboot_msg(uart_packet_t *packet, device_t *state) {
     reboot();
 }
 
-/* Decapsulate and send to the other box */
+/* Decapsulate and send to the other box (write-only non-recursive allowlist) */
 void handle_proxy_msg(uart_packet_t *packet, device_t *state) {
     /* Block packets from being proxied if config mode isn't active. */
     if (!state->config_mode_active)
         return;
 
-    queue_packet(&packet->data[1], (enum packet_type_e)packet->data[0], PACKET_DATA_LENGTH - 1);
+    uint8_t inner_type = packet->data[0];
+    switch (inner_type) {
+        case FLASH_LED_MSG:
+        case WIPE_CONFIG_MSG:
+        case SAVE_CONFIG_MSG:
+        case SET_VAL_MSG:
+        case REBOOT_MSG:
+            break;
+        default:
+            return;
+    }
+
+    queue_packet(&packet->data[1], (enum packet_type_e)inner_type, PACKET_DATA_LENGTH - 1);
 }
 
 /* Process relative mouse command */
@@ -294,30 +320,44 @@ void handle_api_msgs(uart_packet_t *packet, device_t *state) {
         return;
 
     /* Create a pointer to the offset into the structure we need to access */
-    uint8_t *ptr = (((uint8_t *)&global_state) + map->offset);
+    uint8_t *ptr = (((uint8_t *)state) + map->offset);
 
     if (packet->type == SET_VAL_MSG) {
         /* Not allowing writes to objects defined as read-only */
         if (map->readonly)
             return;
 
+        /* Zero the upper byte of uint64 fields (protocol payload carries 7 bytes) */
+        if (map->type == UINT64 && map->len < sizeof(uint64_t))
+            memset(ptr, 0, sizeof(uint64_t));
+
         memcpy(ptr, &packet->data[1], map->len);
+        sanitize_config(&state->config, value_idx);
+
+        if (!state->config_mode_active)
+            return;
+
+        reset_config_timer(state);
     }
     else if (packet->type == GET_VAL_MSG) {
-        uart_packet_t response = {.type=GET_VAL_MSG, .data={[0] = value_idx}};
+        if (!state->config_mode_active)
+            return;
+
+        uart_packet_t response = {.type = GET_VAL_MSG, .data = {[0] = value_idx}};
         memcpy(&response.data[1], ptr, map->len);
         queue_cfg_packet(&response, state);
+        reset_config_timer(state);
     }
-
-    /* With each GET/SET message, we reset the configuration mode timeout */
-    reset_config_timer(state);
 }
 
 /* Handle the "read all" message by calling our "read one" handler for each type */
 void handle_api_read_all_msg(uart_packet_t *packet, device_t *state) {
-    uart_packet_t result = {.type=GET_VAL_MSG};
+    if (!state->config_mode_active)
+        return;
 
-    for (int i = 0; i < get_field_map_length(); i++) {
+    uart_packet_t result = {.type = GET_VAL_MSG};
+
+    for (size_t i = 0; i < get_field_map_length(); i++) {
         result.data[0] = get_field_map_index(i)->idx;
         handle_api_msgs(&result, state);
     }

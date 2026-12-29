@@ -71,6 +71,86 @@ void write_flash_page(uint32_t target_addr, uint8_t *buffer) {
     restore_interrupts(ints);
 }
 
+void sanitize_config(config_t *cfg, int updated_key) {
+    cfg->version          = CURRENT_CONFIG_VERSION;
+    cfg->output[0].number = OUTPUT_A;
+    cfg->output[1].number = OUTPUT_B;
+
+    if (cfg->jump_threshold > MAX_SCREEN_COORD)
+        cfg->jump_threshold = MAX_SCREEN_COORD;
+
+    if (cfg->led_mode > LED_DISABLED)
+        cfg->led_mode = LED_ACTIVE_OUTPUT;
+
+    for (int i = 0; i < NUM_SCREENS; i++) {
+        if (cfg->output[i].border.top < MIN_SCREEN_COORD)
+            cfg->output[i].border.top = MIN_SCREEN_COORD;
+        else if (cfg->output[i].border.top > MAX_SCREEN_COORD)
+            cfg->output[i].border.top = MAX_SCREEN_COORD;
+
+        if (cfg->output[i].border.bottom < MIN_SCREEN_COORD)
+            cfg->output[i].border.bottom = MIN_SCREEN_COORD;
+        else if (cfg->output[i].border.bottom > MAX_SCREEN_COORD)
+            cfg->output[i].border.bottom = MAX_SCREEN_COORD;
+
+        if (cfg->output[i].border.top > cfg->output[i].border.bottom) {
+            bool updated_bottom = (i == 0 && updated_key == 15) || (i == 1 && updated_key == 45);
+            if (updated_bottom)
+                cfg->output[i].border.top = cfg->output[i].border.bottom;
+            else
+                cfg->output[i].border.bottom = cfg->output[i].border.top;
+        }
+
+        if (cfg->output[i].speed_x < MIN_MOUSE_SPEED)
+            cfg->output[i].speed_x = MIN_MOUSE_SPEED;
+        else if (cfg->output[i].speed_x > MAX_MOUSE_SPEED)
+            cfg->output[i].speed_x = MAX_MOUSE_SPEED;
+
+        if (cfg->output[i].speed_y < MIN_MOUSE_SPEED)
+            cfg->output[i].speed_y = MIN_MOUSE_SPEED;
+        else if (cfg->output[i].speed_y > MAX_MOUSE_SPEED)
+            cfg->output[i].speed_y = MAX_MOUSE_SPEED;
+
+        if (cfg->output[i].screen_count < MIN_SCREEN_COUNT)
+            cfg->output[i].screen_count = MIN_SCREEN_COUNT;
+        else if (cfg->output[i].screen_count > MAX_SCREEN_COUNT)
+            cfg->output[i].screen_count = MAX_SCREEN_COUNT;
+
+        if (cfg->output[i].screen_index < 1)
+            cfg->output[i].screen_index = 1;
+        else if (cfg->output[i].screen_index > cfg->output[i].screen_count)
+            cfg->output[i].screen_index = cfg->output[i].screen_count;
+
+        if (cfg->output[i].screensaver.mode > MAX_SS_VAL)
+            cfg->output[i].screensaver.mode = DISABLED;
+
+        cfg->output[i].screensaver.only_if_inactive =
+            cfg->output[i].screensaver.only_if_inactive ? 1 : 0;
+
+        if (cfg->output[i].screensaver.mode != DISABLED &&
+            cfg->output[i].screensaver.idle_time_us < MIN_SCREENSAVER_IDLE_US) {
+            cfg->output[i].screensaver.idle_time_us = MIN_SCREENSAVER_IDLE_US;
+        }
+    }
+
+    /* Enforce output[0].pos != output[1].pos, preserving the newly updated key when colliding */
+    bool pos0_valid = (cfg->output[0].pos == LEFT || cfg->output[0].pos == RIGHT);
+    bool pos1_valid = (cfg->output[1].pos == LEFT || cfg->output[1].pos == RIGHT);
+    if (!pos0_valid && !pos1_valid) {
+        cfg->output[0].pos = default_config.output[0].pos;
+        cfg->output[1].pos = default_config.output[1].pos;
+    } else if (!pos0_valid) {
+        cfg->output[0].pos = (cfg->output[1].pos == LEFT) ? RIGHT : LEFT;
+    } else if (!pos1_valid) {
+        cfg->output[1].pos = (cfg->output[0].pos == LEFT) ? RIGHT : LEFT;
+    } else if (cfg->output[0].pos == cfg->output[1].pos) {
+        if (updated_key == 47)
+            cfg->output[0].pos = (cfg->output[1].pos == LEFT) ? RIGHT : LEFT;
+        else
+            cfg->output[1].pos = (cfg->output[0].pos == LEFT) ? RIGHT : LEFT;
+    }
+}
+
 void load_config(device_t *state) {
     const config_t *config   = ADDR_CONFIG;
     config_t *running_config = &state->config;
@@ -93,9 +173,18 @@ void load_config(device_t *state) {
     /* On any condition failing, we fall back to default config */
     if (magic_header_fail || checksum_fail || version_fail)
         memcpy(running_config, &default_config, sizeof(config_t));
+
+    /* Always start on the main screen (screen_index = 1) with relative_mouse cleared */
+    for (int i = 0; i < NUM_SCREENS; i++)
+        running_config->output[i].screen_index = 1;
+    state->relative_mouse = false;
+
+    sanitize_config(running_config, -1);
 }
 
 void save_config(device_t *state) {
+    sanitize_config(&state->config, -1);
+
     uint8_t *raw_config = (uint8_t *)&state->config;
 
     /* Calculate and update checksum, size without checksum */
@@ -183,30 +272,35 @@ void fetch_packet(device_t *state) {
     }
 }
 
-/* Validating any input is mandatory. Only packets of these type are allowed
+/* Validating any input is mandatory. Only packets of these types are allowed
    to be sent to the device over configuration endpoint. */
 bool validate_packet(uart_packet_t *packet) {
-    const enum packet_type_e ALLOWED_PACKETS[] = {
-        FLASH_LED_MSG,
-        GET_VAL_MSG,
-        GET_ALL_VALS_MSG,
-        SET_VAL_MSG,
-        WIPE_CONFIG_MSG,
-        SAVE_CONFIG_MSG,
-        REBOOT_MSG,
-        PROXY_PACKET_MSG,
-    };
-    uint8_t packet_type = packet->type;
-
-    /* Proxied packets are encapsulated in the data field, but same rules apply */
-    if (packet->type == PROXY_PACKET_MSG)
-        packet_type = packet->data[0];
-
-    for (int i = 0; i < ARRAY_SIZE(ALLOWED_PACKETS); i++) {
-        if (ALLOWED_PACKETS[i] == packet_type)
-            return true;
+    if (packet->type == PROXY_PACKET_MSG) {
+        uint8_t inner_type = packet->data[0];
+        switch (inner_type) {
+            case FLASH_LED_MSG:
+            case WIPE_CONFIG_MSG:
+            case SAVE_CONFIG_MSG:
+            case SET_VAL_MSG:
+            case REBOOT_MSG:
+                return true;
+            default:
+                return false;
+        }
     }
-    return false;
+
+    switch (packet->type) {
+        case FLASH_LED_MSG:
+        case GET_VAL_MSG:
+        case GET_ALL_VALS_MSG:
+        case SET_VAL_MSG:
+        case WIPE_CONFIG_MSG:
+        case SAVE_CONFIG_MSG:
+        case REBOOT_MSG:
+            return true;
+        default:
+            return false;
+    }
 }
 
 
