@@ -75,6 +75,7 @@ typedef struct {
 
   uint8_t buffer[64 + 4];
   uint8_t failed_count; // consecutive failed transactions on the current transfer
+  uint16_t nak_count;   // NAKs received on the current transfer
 
   uint8_t *app_buf;
   uint16_t total_len;

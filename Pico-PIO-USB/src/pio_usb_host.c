@@ -25,6 +25,7 @@
 // endpoints. Backported from upstream 9c8df30, 92ea116, ace22e0.
 enum {
   TRANSACTION_MAX_RETRY = 3,
+  CONTROL_MAX_NAK = 500, // one try per frame, so about 500 ms
 };
 
 static alarm_pool_t *_alarm_pool = NULL;
@@ -505,6 +506,16 @@ static void __no_inline_not_in_flash_func(park_receiver)(const pio_port_t *pp) {
   pio_sm_set_enabled(pio, pp->sm_eop, true);
 }
 
+// A device that missed our ACK can NAK the next stage forever, so give up
+// and let the caller send the request again
+static void __no_inline_not_in_flash_func(fail_stuck_control_transfer)(endpoint_t *ep) {
+  bool const is_control = (ep->ep_num & 0x7f) == 0;
+
+  if (is_control && ++ep->nak_count >= CONTROL_MAX_NAK) {
+    pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_ERROR_BITS);
+  }
+}
+
 static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
                                                              endpoint_t *ep) {
   int res = 0;
@@ -531,6 +542,7 @@ static int __no_inline_not_in_flash_func(usb_in_transaction)(pio_port_t *pp,
     }
   } else if (receive_pid == USB_PID_NAK) {
     // NAK try again next frame
+    fail_stuck_control_transfer(ep);
   } else if (receive_pid == USB_PID_STALL) {
     pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_STALLED_BITS);
   } else {
@@ -578,6 +590,7 @@ static int __no_inline_not_in_flash_func(usb_out_transaction)(pio_port_t *pp,
     pio_usb_ll_transfer_continue(ep, xact_len);
   } else if (receive_token == USB_PID_NAK) {
     // NAK try again next frame
+    fail_stuck_control_transfer(ep);
   } else if (receive_token == USB_PID_STALL) {
     pio_usb_ll_transfer_complete(ep, PIO_USB_INTS_ENDPOINT_STALLED_BITS);
   } else {
