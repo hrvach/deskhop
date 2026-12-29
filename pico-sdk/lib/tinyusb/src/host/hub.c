@@ -197,6 +197,7 @@ bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf
 
   TU_VERIFY(TUSB_CLASS_HUB == itf_desc->bInterfaceClass &&
             0              == itf_desc->bInterfaceSubClass);
+  TU_VERIFY(dev_addr > CFG_TUH_DEVICE_MAX); // only a hub-class device gets a hub address
 
   // hub driver does not support multiple TT yet
   TU_VERIFY(itf_desc->bInterfaceProtocol <= 1);
@@ -334,7 +335,9 @@ static void connection_port_reset_complete (tuh_xfer_t* xfer);
 bool hub_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   (void) xferred_bytes; // TODO can be more than 1 for hub with lots of ports
   (void) ep_addr;
-  TU_VERIFY(result == XFER_RESULT_SUCCESS);
+  if (result != XFER_RESULT_SUCCESS) {
+    return hub_edpt_status_xfer(dev_addr); // keep polling
+  }
 
   hub_interface_t* p_hub = get_itf(dev_addr);
 

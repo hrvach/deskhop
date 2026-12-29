@@ -921,6 +921,7 @@ static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size) {
 }
 
 bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
+  TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUH_ENDPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));
   return hcd_edpt_open(usbh_get_rhport(dev_addr), dev_addr, desc_ep);
 }
@@ -1324,6 +1325,7 @@ static void process_enumeration(tuh_xfer_t* xfer) {
     }
 
     if (!retry) {
+      failed_count = 0; // the next device gets its own retries
       enum_full_complete();
     }
 
@@ -1675,6 +1677,7 @@ static bool _parse_configuration_descriptor(uint8_t dev_addr, tusb_desc_configur
         // bind (associated) interfaces to found driver
         for(uint8_t i=0; i<assoc_itf_count; i++) {
           uint8_t const itf_num = desc_itf->bInterfaceNumber+i;
+          if (itf_num >= CFG_TUH_INTERFACE_MAX) break;
 
           // Interface number must not be used already
           TU_ASSERT( TUSB_INDEX_INVALID_8 == dev->itf2drv[itf_num] );
