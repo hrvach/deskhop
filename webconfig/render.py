@@ -48,7 +48,10 @@ if __name__ == "__main__":
     )
 
     # Compress file and encode to base64
-    encoded_data = {'payload': encode_file(webpage)}
+    encoded_data = {
+        'payload': encode_file(webpage),
+        'uncompressed_len': len(webpage.encode('utf-8')),
+    }
 
     # Tiny Inflate JS decoder (https://github.com/foliojs/tiny-inflate)
     # Decompress the data and replace existing HTML with the decoded version
