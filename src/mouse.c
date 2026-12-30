@@ -237,17 +237,19 @@ void switch_virtual_desktop_macos(device_t *state, int direction) {
 void switch_virtual_desktop(device_t *state, output_t *output, int new_index, int direction) {
     switch (output->os) {
         case MACOS:
+            state->relative_mouse = false;
             switch_virtual_desktop_macos(state, direction);
             break;
 
         case WINDOWS:
-            /* TODO: Switch to relative-only if index > 1, but keep tabs to switch back */
             state->relative_mouse = (new_index > 1);
             break;
 
         case LINUX:
         case ANDROID:
         case OTHER:
+        default:
+            state->relative_mouse = false;
             /* Linux should treat all desktops as a single virtual screen, so you should leave
             screen_count at 1 and it should just work */
             break;
@@ -274,11 +276,12 @@ void do_screen_switch(device_t *state, int direction) {
 
     /* We want to jump in the direction of the other computer */
     if (output->pos != direction) {
-        if (output->screen_index == 1) { /* We are at the border -> switch outputs */
+        if (output->screen_index <= 1) { /* We are at the border -> switch outputs */
             /* No switching allowed if mouse button is held. Should only apply to the border! */
             if (state->mouse_buttons)
                 return;
 
+            state->relative_mouse = false;
             switch_to_another_pc(state, output, 1 - state->active_output, direction);
         }
         /* If here, this output has multiple desktops and we are not on the main one */
