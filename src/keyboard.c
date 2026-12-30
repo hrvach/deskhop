@@ -160,17 +160,31 @@ void update_kbd_state(device_t *state, hid_keyboard_report_t *report, uint8_t de
     if (device_idx >= MAX_DEVICES)
         return;
 
+    uint32_t irq = spin_lock_blocking(state->kbd_state_lock);
+
     /* Update the keyboard state for this device */
     memcpy(&state->local_kbd_states[device_idx], report, sizeof(hid_keyboard_report_t));
 
     /* Track the largest keyboard index we have */
     if (state->max_kbd_idx < device_idx)
         state->max_kbd_idx = device_idx;
+
+    spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* Update the struct storing the state of the keyboard(s) connected to the other board */
 void update_remote_kbd_state(device_t *state, hid_keyboard_report_t *report) {
+    uint32_t irq = spin_lock_blocking(state->kbd_state_lock);
     memcpy(&state->remote_kbd_state, report, sizeof(hid_keyboard_report_t));
+    spin_unlock(state->kbd_state_lock, irq);
+}
+
+/* Clear all local keyboard states */
+void clear_local_kbd_states(device_t *state) {
+    uint32_t irq = spin_lock_blocking(state->kbd_state_lock);
+    memset(state->local_kbd_states, 0, sizeof(state->local_kbd_states));
+    state->max_kbd_idx = 0;
+    spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* Add keys from source to destination, avoiding duplicates */
@@ -189,9 +203,12 @@ static void add_keys(hid_keyboard_report_t *dest, const hid_keyboard_report_t *s
 
 /* Release all keys */
 void release_all_keys(device_t *state) {
+    uint32_t irq = spin_lock_blocking(state->kbd_state_lock);
     memset(state->local_kbd_states, 0, sizeof(state->local_kbd_states));
     memset(&state->remote_kbd_state, 0, sizeof(hid_keyboard_report_t));
-    
+    state->max_kbd_idx = 0;
+    spin_unlock(state->kbd_state_lock, irq);
+
     static hid_keyboard_report_t empty_report = {0};
     queue_kbd_report(&empty_report, state);
 }
@@ -200,6 +217,8 @@ void release_all_keys(device_t *state) {
 /* Combine all keyboard states into a single report */
 void combine_kbd_states(device_t *state, hid_keyboard_report_t *combined_report) {
     memset(combined_report, 0, sizeof(hid_keyboard_report_t));
+
+    uint32_t irq = spin_lock_blocking(state->kbd_state_lock);
 
     /* Combine all local keyboards up to max_kbd_idx */
     for (uint8_t i = 0; i <= state->max_kbd_idx; i++) {
@@ -210,6 +229,8 @@ void combine_kbd_states(device_t *state, hid_keyboard_report_t *combined_report)
     /* Add remote keyboard */
     combined_report->modifier |= state->remote_kbd_state.modifier;
     add_keys(combined_report, &state->remote_kbd_state);
+
+    spin_unlock(state->kbd_state_lock, irq);
 }
 
 /* ==================================================== *
