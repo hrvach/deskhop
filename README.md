@@ -84,7 +84,7 @@ docker-compose -f misc/docker.yml run --rm build_container
 ```
 This ensures reproducible builds.
 
-To rebuild the disk, check disk/ folder and run ```./create.sh```, tweak to your system if needed. You'll need **dosfstools** (to provide mkdosfs),
+To rebuild the disk, check disk/ folder and run ```./create.sh```. You'll need **dosfstools** (providing `mkfs.fat`) and **mtools** (providing `mcopy` and `mtype`); no `sudo` or loop mount is required.
 
 ## Using a pre-built image
 
