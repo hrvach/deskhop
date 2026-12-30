@@ -197,6 +197,9 @@ void process_hid_queue_task(device_t *state) {
 
 /* Task that handles copying firmware from the other device to ours */
 void firmware_upgrade_task(device_t *state) {
+    if (DISABLE_FW_UPGRADE)
+        return;
+
     if (!state->fw.upgrade_in_progress || !state->fw.byte_done)
         return;
 

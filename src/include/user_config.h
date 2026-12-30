@@ -39,7 +39,9 @@
  *
  * */
 
+#ifndef DISABLE_FW_UPGRADE
 #define DISABLE_FW_UPGRADE 0
+#endif
 
 /**===================================================== *
  * ===========  Hotkey for output switching  =========== *

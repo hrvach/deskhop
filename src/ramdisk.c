@@ -74,6 +74,10 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *
     if (uf2->magicStart0 != UF2_MAGIC_START0 || uf2->magicStart1 != UF2_MAGIC_START1 || uf2->magicEnd != UF2_MAGIC_END)
         return (int32_t)bufsize;
 
+    /* Compile-time kill-switch: refuse UF2 firmware writes over legacy MSC. */
+    if (DISABLE_FW_UPGRADE)
+        return -1;
+
     /* Reject malformed blocks before they can write outside the staging slot. */
     if (uf2->payloadSize != FLASH_PAGE_SIZE || uf2->blockNo >= STAGING_PAGES_CNT)
         return -1;
