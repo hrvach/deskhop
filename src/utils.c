@@ -53,22 +53,48 @@ uint32_t calculate_firmware_crc32(void) {
  * Flash and config functions
  * ================================================== */
 
+void fw_abort_to_bootsel(void) {
+    multicore_lockout_start_blocking();
+    (void)save_and_disable_interrupts();
+    flash_range_erase((uint32_t)(uintptr_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
+    reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
+}
+
 void wipe_config(void) {
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
+
+    multicore_lockout_start_blocking();
     uint32_t ints = save_and_disable_interrupts();
-    flash_range_erase((uint32_t)ADDR_CONFIG - XIP_BASE, FLASH_SECTOR_SIZE);
+    flash_range_erase((uint32_t)(uintptr_t)ADDR_CONFIG - XIP_BASE, FLASH_SECTOR_SIZE);
     restore_interrupts(ints);
+    multicore_lockout_end_blocking();
+
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
 }
 
 void write_flash_page(uint32_t target_addr, uint8_t *buffer) {
+    if ((target_addr & (FLASH_PAGE_SIZE - 1u)) != 0)
+        return;
+
     /* Start of sector == first 256-byte page in a 4096 byte block */
     bool is_sector_start = (target_addr & 0xf00) == 0;
 
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
+
+    multicore_lockout_start_blocking();
     uint32_t ints = save_and_disable_interrupts();
     if (is_sector_start)
         flash_range_erase(target_addr, FLASH_SECTOR_SIZE);
 
     flash_range_program(target_addr, buffer, FLASH_PAGE_SIZE);
     restore_interrupts(ints);
+    multicore_lockout_end_blocking();
+
+    global_state.core1_last_loop_pass = time_us_32();
+    watchdog_update();
 }
 
 void load_config(device_t *state) {
@@ -95,19 +121,22 @@ void load_config(device_t *state) {
         memcpy(running_config, &default_config, sizeof(config_t));
 }
 
+_Static_assert(sizeof(config_t) <= FLASH_PAGE_SIZE, "config_t must fit in one flash page");
+
 void save_config(device_t *state) {
     uint8_t *raw_config = (uint8_t *)&state->config;
+    uint8_t page_buf[FLASH_PAGE_SIZE];
 
     /* Calculate and update checksum, size without checksum */
-    uint32_t checksum      = calc_crc32(raw_config, offsetof(config_t, checksum));;
+    uint32_t checksum      = calc_crc32(raw_config, offsetof(config_t, checksum));
     state->config.checksum = checksum;
 
-    /* Copy the config to buffer and pad the rest with zeros */
-    memcpy(state->page_buffer, raw_config, sizeof(config_t));
-    memset(state->page_buffer + sizeof(config_t), 0, FLASH_PAGE_SIZE - sizeof(config_t));
+    /* Copy the config to stack buffer and pad the rest with zeros */
+    memcpy(page_buf, raw_config, sizeof(config_t));
+    memset(page_buf + sizeof(config_t), 0, FLASH_PAGE_SIZE - sizeof(config_t));
 
     /* Write the new config to flash */
-    write_flash_page((uint32_t)ADDR_CONFIG - XIP_BASE, state->page_buffer);
+    write_flash_page((uint32_t)(uintptr_t)ADDR_CONFIG - XIP_BASE, page_buf);
 }
 
 void reset_config_timer(device_t *state) {
@@ -123,18 +152,21 @@ void _configure_flash_cs(enum gpio_override gpo, uint pin_index) {
 
 bool is_bootsel_pressed(void) {
   const uint CS_PIN_INDEX = 1;
+  /* Lock out the peer core before tri-stating QSPI flash CS so Core 0 cannot touch XIP. */
+  multicore_lockout_start_blocking();
   uint32_t flags = save_and_disable_interrupts();
 
   /* Set chip select to high impedance */
   _configure_flash_cs(GPIO_OVERRIDE_LOW, CS_PIN_INDEX);
-  sleep_us(20);
+  busy_wait_us_32(20);
 
-  /* Button pressed pulls pin DOWN, so invert */
+  /* Button pressed pulls pin DOWN, so invert */
   bool button_pressed = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
 
   /* Restore chip select state */
   _configure_flash_cs(GPIO_OVERRIDE_NORMAL, CS_PIN_INDEX);
   restore_interrupts(flags);
+  multicore_lockout_end_blocking();
 
   return button_pressed;
 }
