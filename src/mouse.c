@@ -15,6 +15,7 @@
 #define MACOS_SWITCH_MOVE_X 10
 #define MACOS_SWITCH_MOVE_COUNT 5
 #define ACCEL_POINTS 7
+#define MAX_WAITING_REPORTS 40 /* 40 ms when the computer polls at 1000 Hz */
 
 uint16_t get_jump_threshold(output_t *output, enum screen_pos_e direction) {
     const uint16_t NO_JUMP_THRESHOLD = 0;
@@ -385,12 +386,34 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
  * Mouse Queue Section
  * ==================================================== */
 
+static uint8_t last_sent_buttons = 0;
+
+/* If the computer falls behind polling, discard old position updates from the queue to avoid lag */
+static void truncate_mouse_queue_if_lagging(device_t *state) {
+    mouse_report_t oldest;
+
+    while (queue_get_level(&state->mouse_queue) > MAX_WAITING_REPORTS) {
+        queue_try_peek(&state->mouse_queue, &oldest);
+
+        bool clicked  = oldest.buttons != last_sent_buttons;
+        bool scrolled = oldest.wheel != 0 || oldest.pan != 0;
+        bool relative = oldest.mode == RELATIVE;
+
+        if (clicked || scrolled || relative)
+            return;
+
+        queue_try_remove(&state->mouse_queue, &oldest);
+    }
+}
+
 void process_mouse_queue_task(device_t *state) {
     mouse_report_t report = {0};
 
     /* We need to be connected to the host to send messages */
     if (!state->tud_connected)
         return;
+
+    truncate_mouse_queue_if_lagging(state);
 
     /* Peek first, if there is anything there... */
     if (!queue_try_peek(&state->mouse_queue, &report))
@@ -415,8 +438,10 @@ void process_mouse_queue_task(device_t *state) {
         = tud_mouse_report(report.mode, report.buttons, report.x, report.y, report.wheel, report.pan);
 
     /* ... then we can remove it from the queue */
-    if (succeeded)
+    if (succeeded) {
         queue_try_remove(&state->mouse_queue, &report);
+        last_sent_buttons = report.buttons;
+    }
 }
 
 void queue_mouse_report(mouse_report_t *report, device_t *state) {
