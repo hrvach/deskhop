@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.6)
+cmake_minimum_required(VERSION 3.13)
 
 ## Version Configuration.
 ## Define e.g. 0.72 as major 0 and minor 72
@@ -26,8 +26,9 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(PICO_COPY_TO_RAM 1)
 
-## Compiler Flags
-set(CMAKE_C_FLAGS "-Ofast -Wall -mcpu=cortex-m0plus -mtune=cortex-m0plus -fstack-usage")
+## Compiler Flags (preserve Pico SDK -mcpu=cortex-m0plus -mthumb and per-config Debug/Release flags)
+string(APPEND CMAKE_C_FLAGS " -Wall -mtune=cortex-m0plus -fstack-usage")
+set(CMAKE_C_FLAGS_RELEASE "-Ofast -DNDEBUG")
 
 ## Initialize Pico SDK
 pico_sdk_init()
@@ -104,6 +105,7 @@ set(binary deskhop)
 set(DISK_ASM "${CMAKE_CURRENT_LIST_DIR}/disk/disk.S")
 set(DISK_BIN "${CMAKE_CURRENT_LIST_DIR}/disk/disk.img")
 set_property(SOURCE ${DISK_ASM} APPEND PROPERTY COMPILE_OPTIONS "-x" "assembler-with-cpp")
+set_property(SOURCE ${DISK_ASM} APPEND PROPERTY OBJECT_DEPENDS "${DISK_BIN}")
 
 add_executable(${binary} ${DISK_ASM})
 
