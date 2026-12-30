@@ -168,11 +168,9 @@ void handle_keyboard_descriptor_values(report_val_t *src, report_val_t *dst, hid
 }
 
 void handle_buttons(report_val_t *src, report_val_t *dst, hid_interface_t *iface) {
-    /* Constant is normally used for padding with mouse buttons, aggregate to simplify things */
-    if (src->item_type == CONSTANT) {
-        iface->mouse.buttons.size += src->size;
+    /* Ignore constant padding items so they don't inflate buttons.size or leak padding bits */
+    if (src->item_type == CONSTANT)
         return;
-    }
 
     /* Some mice declare extra buttons in a second field, don't let it replace the main ones */
     if (iface->mouse.is_found && iface->mouse.buttons.report_id == src->report_id)
