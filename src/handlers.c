@@ -144,6 +144,10 @@ void disable_screensaver_hotkey_handler(device_t *state, hid_keyboard_report_t *
 
 /* Put the device into a special configuration mode */
 void config_enable_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
+    /* Do not trigger a reboot or config toggle while an in-place flash upgrade is active */
+    if (fw_any_upgrade_in_progress(state))
+        return;
+
     /* If config mode is already active, skip this and reboot to return to normal mode */
     if (!state->config_mode_active) {
         watchdog_hw->scratch[5] = MAGIC_WORD_1;
@@ -330,6 +334,10 @@ void handle_api_read_all_msg(uart_packet_t *packet, device_t *state) {
 
 /* Process request packet and create a response */
 void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
+    /* Refuse to serve flash reads while an upgrade or watchdog reboot is in progress */
+    if (fw_any_upgrade_in_progress(state) || state->reboot_requested)
+        return;
+
     uint32_t address = packet->data32[0];
 
     if (address >= STAGING_IMAGE_SIZE)
@@ -343,31 +351,33 @@ void handle_request_byte_msg(uart_packet_t *packet, device_t *state) {
 }
 
 /* Process response message following a request we sent to read a byte */
-/* state->page_offset and state->page_number are kept locally and compared to returned values */
+/* state->fw.address tracks the expected word offset locally and is compared to returned values */
 void handle_response_byte_msg(uart_packet_t *packet, device_t *state) {
-    uint16_t offset = packet->data[0];
+    if (state->reboot_requested || !state->fw.upgrade_in_progress || state->fw.byte_done)
+        return;
+
+    uint16_t offset  = packet->data[0];
     uint32_t address = packet->data32[0];
 
-    if (address != state->fw.address) {
-        state->fw.upgrade_in_progress = false;
-        state->fw.address = 0;
+    /* Ignore stale/duplicate or mismatched responses instead of aborting mid-transfer;
+       genuine stalls are handled by the bounded retry timer in firmware_upgrade_task(). */
+    if (address != state->fw.address)
         return;
-    }
-    else {
-        /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
-        if((address & 0xfff) == 0x000)
-            toggle_led();
-    }
+
+    /* Provide visual feedback of the ongoing copy by toggling LED for every sector */
+    if ((address & 0xfff) == 0x000)
+        toggle_led();
 
     /* Update checksum as we receive each byte */
     if (address < STAGING_IMAGE_SIZE - FLASH_SECTOR_SIZE)
-        for (int i=0; i<4; i++)
+        for (int i = 0; i < 4; i++)
             state->fw.checksum = crc32_iter(state->fw.checksum, packet->data[4 + i]);
 
     memcpy(state->page_buffer + offset, &packet->data32[1], sizeof(uint32_t));
 
-    /* Neeeeeeext byte, please! */
+    /* Neeeeeeext word, please! */
     state->fw.address += sizeof(uint32_t);
+    state->fw.retries = 0;
     state->fw.byte_done = true;
 }
 
@@ -379,20 +389,27 @@ void handle_heartbeat_msg(uart_packet_t *packet, device_t *state) {
     if (DISABLE_FW_UPGRADE)
         return;
 
-    if (state->fw.upgrade_in_progress)
+    if (fw_any_upgrade_in_progress(state) || state->reboot_requested)
         return;
 
     /* If the other board isn't running a newer version, we are done */
     if (other_running_version <= state->_running_fw.version)
         return;
 
-    /* It is? Ok, kick off the firmware upgrade */
-    state->fw = (fw_upgrade_state_t) {
-        .upgrade_in_progress = true,
-        .byte_done = true,
-        .address = 0,
-        .checksum = 0xffffffff,
-    };
+    /* Suppress immediate re-trigger on a peer version that just stalled before first flash write */
+    if (other_running_version == state->fw.failed_version &&
+        time_us_64() < state->fw.backoff_until_us)
+        return;
+
+    /* Kick off the UART firmware upgrade without clobbering MSC or backoff state */
+    state->fw.address             = 0;
+    state->fw.checksum            = 0xffffffffu;
+    state->fw.pages_written       = 0;
+    state->fw.last_req_us         = 0;
+    state->fw.peer_version        = other_running_version;
+    state->fw.retries             = 0;
+    state->fw.byte_done           = true;
+    state->fw.upgrade_in_progress = true;
 }
 
 

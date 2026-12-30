@@ -53,7 +53,14 @@ uint32_t calculate_firmware_crc32(void) {
  * Flash and config functions
  * ================================================== */
 
+bool fw_any_upgrade_in_progress(const device_t *state) {
+    return state->fw.upgrade_in_progress || state->fw.msc_in_progress;
+}
+
 void wipe_config(void) {
+    if (fw_any_upgrade_in_progress(&global_state) || global_state.reboot_requested)
+        return;
+
     uint32_t ints = save_and_disable_interrupts();
     flash_range_erase((uint32_t)ADDR_CONFIG - XIP_BASE, FLASH_SECTOR_SIZE);
     restore_interrupts(ints);
@@ -96,6 +103,9 @@ void load_config(device_t *state) {
 }
 
 void save_config(device_t *state) {
+    if (fw_any_upgrade_in_progress(state) || state->reboot_requested)
+        return;
+
     uint8_t *raw_config = (uint8_t *)&state->config;
 
     /* Calculate and update checksum, size without checksum */
@@ -139,14 +149,18 @@ bool is_bootsel_pressed(void) {
   return button_pressed;
 }
 
-void request_byte(device_t *state, uint32_t address) {
+bool request_byte(device_t *state, uint32_t address) {
     uart_packet_t packet = {
         .data32[0] = address,
         .type = REQUEST_BYTE_MSG,
     };
-    state->fw.byte_done = false;
 
-    queue_try_add(&global_state.uart_tx_queue, &packet);
+    if (!queue_try_add(&state->uart_tx_queue, &packet))
+        return false;
+
+    state->fw.byte_done   = false;
+    state->fw.last_req_us = time_us_64();
+    return true;
 }
 
 void reboot(void) {

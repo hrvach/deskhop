@@ -74,34 +74,48 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *
     if (uf2->magicStart0 != UF2_MAGIC_START0 || uf2->magicStart1 != UF2_MAGIC_START1 || uf2->magicEnd != UF2_MAGIC_END)
         return (int32_t)bufsize;
 
+    /* Refuse UF2 firmware writes once a watchdog reboot has been requested. */
+    if (global_state.reboot_requested)
+        return -1;
+
     /* Reject malformed blocks before they can write outside the staging slot. */
     if (uf2->payloadSize != FLASH_PAGE_SIZE || uf2->blockNo >= STAGING_PAGES_CNT)
         return -1;
 
     if (uf2->blockNo == 0) {
-        global_state.fw.checksum = 0xffffffff;
+        if (global_state.fw.upgrade_in_progress)
+            return -1;
 
-        /* Make sure nobody else touches the flash during this operation, otherwise we get empty pages */
-        global_state.fw.upgrade_in_progress = true;
+        global_state.fw.msc_checksum      = 0xffffffffu;
+        global_state.fw.msc_last_write_us = time_us_64();
+
+        /* Mark MSC upgrade active (separate from Core 1's UART upgrade_in_progress flag) */
+        global_state.fw.msc_in_progress = true;
     }
 
     /* Update checksum continuously as blocks are being received */
     const uint32_t last_block_with_checksum = (STAGING_IMAGE_SIZE - FLASH_SECTOR_SIZE) / FLASH_PAGE_SIZE;
-    for (int i=0; i<FLASH_PAGE_SIZE && uf2->blockNo < last_block_with_checksum; i++)
-        global_state.fw.checksum = crc32_iter(global_state.fw.checksum, buffer[32 + i]);
+    for (int i = 0; i < FLASH_PAGE_SIZE && uf2->blockNo < last_block_with_checksum; i++)
+        global_state.fw.msc_checksum = crc32_iter(global_state.fw.msc_checksum, buffer[32 + i]);
 
     write_flash_page(flash_addr, &buffer[32]);
+    global_state.fw.msc_flash_written = true;
+    global_state.fw.msc_last_write_us = time_us_64();
 
     if (is_final_block) {
-        global_state.fw.checksum = ~global_state.fw.checksum;
+        global_state.fw.msc_checksum = ~global_state.fw.msc_checksum;
 
         /* If checksums don't match, overwrite first sector and rely on ROM bootloader for recovery */
-        if (global_state.fw.checksum != calculate_firmware_crc32()) {
+        if (global_state.fw.msc_checksum != calculate_firmware_crc32()) {
             flash_range_erase((uint32_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
             reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
         }
         else {
-            global_state.reboot_requested = true;
+            /* Set reboot_requested BEFORE clearing msc_in_progress so Core 1 cannot
+               start a UART pull or flash write during the 500 ms watchdog countdown. */
+            global_state.reboot_requested     = true;
+            global_state.fw.msc_in_progress   = false;
+            global_state.fw.msc_flash_written = false;
         }
     }
 
@@ -110,6 +124,24 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *
     watchdog_update();
 
     return (int32_t)bufsize;
+}
+
+void msc_upgrade_timeout_check(device_t *state) {
+    if (!state->fw.msc_in_progress)
+        return;
+
+    uint64_t now = time_us_64();
+    if (now < state->fw.msc_last_write_us || (now - state->fw.msc_last_write_us) < FW_MSC_TIMEOUT_US)
+        return;
+
+    if (!state->fw.msc_flash_written) {
+        state->fw.msc_in_progress = false;
+        return;
+    }
+
+    /* Aborted MSC copy after flash writes started: wipe sector 0 so ROM BOOTSEL recovers safely. */
+    flash_range_erase((uint32_t)ADDR_FW_RUNNING - XIP_BASE, FLASH_SECTOR_SIZE);
+    reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
 }
 
 /* This is a super-dumb, rudimentary disk, any other scsi command is simply rejected */
