@@ -170,6 +170,18 @@ void tud_cdc_rx_cb(uint8_t itf) {
  * ===============  USB HOST Section  =============== *
  * ================================================== */
 
+/* Some keyboards (e.g. HFD NUT75 dongle, 0c45:fef9) declare their typing interface with
+   bInterfaceProtocol = Mouse, while the report descriptor actually contains a keyboard.
+   Trust the descriptor. Don't use num_keyboards here: it stays 0 for keyboards without
+   report IDs, and media keys count towards it. */
+static bool iface_has_keyboard(const hid_interface_t *iface) {
+    for (int id = 0; id < REPORT_ID_MAP_SIZE; id++) {
+        if (iface->report_handler[id] == REPORT_RECEIVER_KEYBOARD)
+            return true;
+    }
+    return false;
+}
+
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
@@ -188,6 +200,13 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
 
         case HID_ITF_PROTOCOL_MOUSE:
             global_state.mouse_connected = false;
+
+            /* This "mouse" was our keyboard, so clean up like we do for a real one */
+            if (dev_addr == global_state.kbd_dev_addr && instance == global_state.kbd_instance
+                && iface_has_keyboard(iface)) {
+                global_state.keyboard_connected = false;
+                memset(&global_state.local_kbd_states, 0, sizeof(global_state.local_kbd_states));
+            }
             break;
     }
 
@@ -252,6 +271,16 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
         global_state.mouse_connected = true;
     }
 
+    /* Symmetric case: the descriptor contains a keyboard, but the interface claims to be a mouse. */
+    if (itf_protocol == HID_ITF_PROTOCOL_MOUSE && iface_has_keyboard(iface)) {
+        /* Don't take over from a keyboard that is already there */
+        if (!global_state.keyboard_connected) {
+            global_state.kbd_dev_addr       = dev_addr;
+            global_state.kbd_instance       = instance;
+            global_state.keyboard_connected = true;
+        }
+    }
+
     /* Flash local led to indicate a device was connected */
     blink_led(&global_state);
 
@@ -283,7 +312,12 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
        Note: Slot MAX_DEVICES-1 is reserved for the remote device (used in handle_keyboard_uart_msg) */
     uint8_t device_idx;
 
-    if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
+    /* Without report IDs an interface has a single report, so the descriptor tells us its type
+       even if the interface claims to be a mouse. With IDs, report_handler sorts it out below. */
+    bool is_keyboard = itf_protocol == HID_ITF_PROTOCOL_KEYBOARD
+                       || (itf_protocol == HID_ITF_PROTOCOL_MOUSE && iface_has_keyboard(iface));
+
+    if (is_keyboard) {
         if (dev_addr == global_state.kbd_dev_addr && instance == global_state.kbd_instance) {
             /* Primary keyboard */
             device_idx = 0;
@@ -314,7 +348,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
         if (receiver != NULL)
             receiver((uint8_t *)report, len, device_idx, iface);
     }
-    else if (itf_protocol == HID_ITF_PROTOCOL_KEYBOARD) {
+    else if (is_keyboard) {
         process_keyboard_report((uint8_t *)report, len, device_idx, iface);
     }
     else if (itf_protocol == HID_ITF_PROTOCOL_MOUSE) {
