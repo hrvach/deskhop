@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hardware/pio.h"
+#include "hardware/timer.h"
 #include "pio_usb_configuration.h"
 #include "usb_definitions.h"
 
@@ -132,6 +133,14 @@ void pio_usb_bus_send_token(const pio_port_t *pp, uint8_t token, uint8_t addr,
 
 static __always_inline port_pin_status_t
 pio_usb_bus_get_line_state(root_port_t *root) {
+#if PICO_RP2350
+  // Inputs can get stuck high (erratum E9), turning them off for 1 us releases them
+  gpio_set_input_enabled(root->pin_dp, false);
+  gpio_set_input_enabled(root->pin_dm, false);
+  busy_wait_us_32(1);
+  gpio_set_input_enabled(root->pin_dp, true);
+  gpio_set_input_enabled(root->pin_dm, true);
+#endif
   uint8_t dp = gpio_get(root->pin_dp) ? 0 : 1;
   uint8_t dm = gpio_get(root->pin_dm) ? 0 : 1;
 

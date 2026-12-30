@@ -4,205 +4,358 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <limits.h>
-#include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include "pico.h"
 #include "pico/time.h"
-#include "pico/util/pheap.h"
 #include "pico/sync.h"
+#include "pico/runtime_init.h"
 
 const absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(nil_time, 0);
 const absolute_time_t ABSOLUTE_TIME_INITIALIZED_VAR(at_the_end_of_time, INT64_MAX);
 
+// If cooperative lock/sleep routines are overridden (e.g. for RTOS integration), use them. This
+// lets an RTOS schedule out sleeping tasks for active ones. Otherwise use SEV/WFE directly, to
+// allow a core to sleep until a timer IRQ fires (including when the IRQ is on a different core).
+#ifndef PICO_TIME_USE_SLEEP_NOTIFIER
+#if LOCK_INTERNAL_SPIN_UNLOCK_WITH_WAIT_OVERRIDDEN | LOCK_INTERNAL_SPIN_UNLOCK_WITH_NOTIFY_OVERRIDDEN | LOCK_INTERNAL_SPIN_UNLOCK_WITH_BEST_EFFORT_WAIT_OR_TIMEOUT_OVERRIDDEN
+#define PICO_TIME_USE_SLEEP_NOTIFIER 1
+#endif
+#endif
+
 typedef struct alarm_pool_entry {
-    absolute_time_t target;
+    // next entry link or -1
+    int16_t next;
+    // low 15 bits are a sequence number used in the low word of the alarm_id so that
+    // the alarm_id for this entry only repeats every 32767 adds (note this value is never zero)
+    // the top bit is a cancellation flag.
+    volatile uint16_t sequence;
+    int64_t target;
     alarm_callback_t callback;
     void *user_data;
 } alarm_pool_entry_t;
 
 struct alarm_pool {
-    pheap_t *heap;
+    uint8_t timer_alarm_num;
+    uint8_t core_num;
+    // this is protected by the lock (threads allocate from it, and the IRQ handler adds back to it)
+    int16_t free_head;
+    // this is protected by the lock (threads add to it, the IRQ handler removes from it)
+    volatile int16_t new_head;
+    volatile bool has_pending_cancellations;
+
+    // this is owned by the IRQ handler so doesn't need additional locking
+    int16_t ordered_head;
+    uint16_t num_entries;
+    alarm_pool_timer_t *timer;
     spin_lock_t *lock;
     alarm_pool_entry_t *entries;
-    // one byte per entry, used to provide more longevity to public IDs than heap node ids do
-    // (this is increment every time the heap node id is re-used)
-    uint8_t *entry_ids_high;
-    alarm_id_t alarm_in_progress; // this is set during a callback from the IRQ handler... it can be cleared by alarm_cancel to prevent repeats
-    uint8_t hardware_alarm_num;
-    uint8_t core_num;
 };
 
 #if !PICO_TIME_DEFAULT_ALARM_POOL_DISABLED
 // To avoid bringing in calloc, we statically allocate the arrays and the heap
-PHEAP_DEFINE_STATIC(default_alarm_pool_heap, PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS);
 static alarm_pool_entry_t default_alarm_pool_entries[PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS];
-static uint8_t default_alarm_pool_entry_ids_high[PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS];
-static lock_core_t sleep_notifier;
 
 static alarm_pool_t default_alarm_pool = {
-        .heap = &default_alarm_pool_heap,
         .entries = default_alarm_pool_entries,
-        .entry_ids_high = default_alarm_pool_entry_ids_high,
 };
 
 static inline bool default_alarm_pool_initialized(void) {
     return default_alarm_pool.lock != NULL;
 }
+
+#if PICO_TIME_USE_SLEEP_NOTIFIER
+static lock_core_t sleep_notifier;
+#endif
 #endif
 
-static alarm_pool_t *pools[NUM_TIMERS];
-static void alarm_pool_post_alloc_init(alarm_pool_t *pool, uint hardware_alarm_num);
+#include "pico/time_adapter.h"
 
+static alarm_pool_t *pools[TA_NUM_TIMERS][TA_NUM_TIMER_ALARMS];
 
-static inline alarm_pool_entry_t *get_entry(alarm_pool_t *pool, pheap_node_id_t id) {
-    assert(id && id <= pool->heap->max_nodes);
-    return pool->entries + id - 1;
+static void alarm_pool_post_alloc_init(alarm_pool_t *pool, alarm_pool_timer_t *timer, uint hardware_alarm_num, uint max_timers);
+
+static inline int16_t alarm_index(alarm_id_t id) {
+    return (int16_t)(id >> 16);
 }
 
-static inline uint8_t *get_entry_id_high(alarm_pool_t *pool, pheap_node_id_t id) {
-    assert(id && id <= pool->heap->max_nodes);
-    return pool->entry_ids_high + id - 1;
+static inline uint16_t alarm_sequence(alarm_id_t id) {
+    return (uint16_t)id;
 }
 
-bool timer_pool_entry_comparator(void *user_data, pheap_node_id_t a, pheap_node_id_t b) {
-    alarm_pool_t *pool = (alarm_pool_t *)user_data;
-    return to_us_since_boot(get_entry(pool, a)->target) < to_us_since_boot(get_entry(pool, b)->target);
+static alarm_id_t make_alarm_id(int index, uint16_t counter) {
+    return index << 16 | counter;
 }
 
-static inline alarm_id_t make_public_id(uint8_t id_high, pheap_node_id_t id) {
-    return (alarm_id_t)(((uint)id_high << 8u * sizeof(id)) | id);
-}
-
-void alarm_pool_init_default() {
+#if !PICO_RUNTIME_NO_INIT_DEFAULT_ALARM_POOL
+void __weak runtime_init_default_alarm_pool(void) {
 #if !PICO_TIME_DEFAULT_ALARM_POOL_DISABLED
     // allow multiple calls for ease of use from host tests
     if (!default_alarm_pool_initialized()) {
-        ph_post_alloc_init(default_alarm_pool.heap, PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS,
-                           timer_pool_entry_comparator, &default_alarm_pool);
-        hardware_alarm_claim(PICO_TIME_DEFAULT_ALARM_POOL_HARDWARE_ALARM_NUM);
+        alarm_pool_timer_t *timer = alarm_pool_get_default_timer();
+        ta_hardware_alarm_claim(timer, PICO_TIME_DEFAULT_ALARM_POOL_HARDWARE_ALARM_NUM);
         alarm_pool_post_alloc_init(&default_alarm_pool,
-                                   PICO_TIME_DEFAULT_ALARM_POOL_HARDWARE_ALARM_NUM);
+                                   timer,
+                                   PICO_TIME_DEFAULT_ALARM_POOL_HARDWARE_ALARM_NUM,
+                                   PICO_TIME_DEFAULT_ALARM_POOL_MAX_TIMERS);
     }
+#if PICO_TIME_USE_SLEEP_NOTIFIER
     lock_init(&sleep_notifier, PICO_SPINLOCK_ID_TIMER);
 #endif
+#endif
+}
+#endif
+
+void alarm_pool_init_default(void) {
+    runtime_init_default_alarm_pool();
 }
 
 #if !PICO_TIME_DEFAULT_ALARM_POOL_DISABLED
-alarm_pool_t *alarm_pool_get_default() {
+alarm_pool_t *alarm_pool_get_default(void) {
     assert(default_alarm_pool_initialized());
     return &default_alarm_pool;
 }
+
+#if defined(PICO_RUNTIME_INIT_DEFAULT_ALARM_POOL) && !PICO_RUNTIME_SKIP_INIT_DEFAULT_ALARM_POOL
+PICO_RUNTIME_INIT_FUNC_RUNTIME(runtime_init_default_alarm_pool, PICO_RUNTIME_INIT_DEFAULT_ALARM_POOL);
+#endif
 #endif
 
-static pheap_node_id_t add_alarm_under_lock(alarm_pool_t *pool, absolute_time_t time, alarm_callback_t callback,
-                                       void *user_data, pheap_node_id_t reuse_id, bool create_if_past, bool *missed) {
-    pheap_node_id_t id;
-    if (reuse_id) {
-        assert(!ph_contains_node(pool->heap, reuse_id));
-        id = reuse_id;
-    } else {
-        id = ph_new_node(pool->heap);
-    }
-    if (id) {
-        alarm_pool_entry_t *entry = get_entry(pool, id);
-        entry->target = time;
-        entry->callback = callback;
-        entry->user_data = user_data;
-        if (id == ph_insert_node(pool->heap, id)) {
-            bool is_missed = hardware_alarm_set_target(pool->hardware_alarm_num, time);
-            if (is_missed && !create_if_past) {
-                ph_remove_and_free_node(pool->heap, id);
-            }
-            if (missed) *missed = is_missed;
+// note the timer is created with IRQs on this core
+alarm_pool_t *alarm_pool_create_on_timer(alarm_pool_timer_t *timer, uint hardware_alarm_num, uint max_timers) {
+    alarm_pool_t *pool = (alarm_pool_t *) malloc(sizeof(alarm_pool_t));
+    if (pool) {
+        pool->entries = (alarm_pool_entry_t *) calloc(max_timers, sizeof(alarm_pool_entry_t));
+        if (pool->entries) {
+            ta_hardware_alarm_claim(timer, hardware_alarm_num);
+            alarm_pool_post_alloc_init(pool, timer, hardware_alarm_num, max_timers);
+        } else {
+            free(pool);
+            pool = NULL;
         }
     }
-    return id;
+    return pool;
 }
 
-static void alarm_pool_alarm_callback(uint alarm_num) {
-    // note this is called from timer IRQ handler
-    alarm_pool_t *pool = pools[alarm_num];
-    bool again;
+alarm_pool_t *alarm_pool_create_on_timer_with_unused_hardware_alarm(alarm_pool_timer_t *timer, uint max_timers) {
+    alarm_pool_t *pool = (alarm_pool_t *) malloc(sizeof(alarm_pool_t));
+    if (pool) {
+        pool->entries = (alarm_pool_entry_t *) calloc(max_timers, sizeof(alarm_pool_entry_t));
+        if (pool->entries) {
+            alarm_pool_post_alloc_init(pool, timer, (uint) ta_hardware_alarm_claim_unused(timer, true), max_timers);
+        } else {
+            free(pool);
+            pool = NULL;
+        }
+    }
+    return pool;
+}
+
+static void alarm_pool_irq_handler(void);
+
+// marker which we can use in place of handler function to indicate we are a repeating timer
+
+#define repeating_timer_marker ((alarm_callback_t)(uintptr_t)2)
+
+static void alarm_pool_irq_handler(void) {
+    // This IRQ handler is the main engine for the timer code. It runs on the core that created the alarm pool.
+    //
+    // It is fired:
+    //
+    // i. by the timer alarm h/w
+    // ii. forced by the timer code when an alarm is added or removed.
+    //
+    // The IRQ handler is responsible for maintaining an ordered list of alarms, and configuring the next
+    // hardware alarm via the time_adapter (ta_ functions). Because this IRQ handler runs on a single core
+    // and isn't re-entrant, we don't need locks within the handler. Locks _are_ however needed to walk or modify
+    // the "free" or "new" alarm lists which are also touched by clients.
+    //
+    // This layout has proved to be (somewhat) easier to reason about.
+    //
+    // As a further wrinkle, this IRQ handler maintains an invariant that:
+    //
+    // once an alarm is added, an event (SEV) will be fired either on or before that time, even if the
+    // alarm is subsequently canceled. This invariant is relied on by best_effort_wfe_or_timeout() (for
+    // details see comment there)
+
+    // Figure out correct alarm_pool instance
+    uint timer_alarm_num;
+    alarm_pool_timer_t *timer = ta_from_current_irq(&timer_alarm_num);
+    uint timer_num = ta_timer_num(timer);
+    alarm_pool_t *pool = pools[timer_num][timer_alarm_num];
+    assert(pool->timer_alarm_num == timer_alarm_num);
+
+    // Clear any forced irq from a client before processing any add/cancel requests from the client code, which
+    //    adds the requests before forcing the IRQ to make sure we don't race
+    ta_clear_force_irq(timer, timer_alarm_num);
+
+    int64_t earliest_target;
+    // This loop (more than one pass) really just serves the purpose of avoiding having to leave and re-enter the IRQ
+    // if the next alarm is already due. We might call it a "logical" IRQ, or "due" wakeup
+    //
+    // Note that cancellations are applied at the end of a pass, after the hardware has been armed,
+    // so a canceled alarm still contributes the timeout it was added with (see the invariant above)
     do {
-        absolute_time_t now = get_absolute_time();
-        alarm_callback_t callback = NULL;
-        absolute_time_t target = nil_time;
-        void *user_data = NULL;
-        uint8_t id_high;
-        again = false;
-        uint32_t save = spin_lock_blocking(pool->lock);
-        pheap_node_id_t next_id = ph_peek_head(pool->heap);
-        if (next_id) {
-            alarm_pool_entry_t *entry = get_entry(pool, next_id);
-            if (absolute_time_diff_us(now, entry->target) <= 0) {
-                // we don't free the id in case we need to re-add the timer
-                pheap_node_id_t __unused removed_id = ph_remove_head(pool->heap, false);
-                assert(removed_id == next_id); // will be true under lock
-                target = entry->target;
-                callback = entry->callback;
-                user_data = entry->user_data;
-                assert(callback);
-                id_high = *get_entry_id_high(pool, next_id);
-                pool->alarm_in_progress = make_public_id(id_high, removed_id);
-            } else {
-                if (hardware_alarm_set_target(alarm_num, entry->target)) {
-                    again = true;
+        // 1. Clear the hardware alarm if any, as we're servicing it, and will re-configure the alarm later
+        ta_clear_irq(timer, timer_alarm_num);
+
+        // 2. Look at the earliest existing alarm before dealing with anything else. If two alarms are due, we have
+        //    a race anyway, so the ordering is somewhat arbitrary, and this way we do as little work as possible
+        //    before firing an alarm
+
+        int16_t earliest_index = pool->ordered_head;
+        if (earliest_index >= 0) {
+            // We have an existing alarm ...
+            alarm_pool_entry_t *earliest_entry = &pool->entries[earliest_index];
+            earliest_target = earliest_entry->target;
+
+            if (((int64_t)ta_time_us_64(timer) - earliest_target) >= 0) {
+                // ... which is due ...
+                int64_t delta;
+                // ... so fire it and figure the delta to the next timeout
+                if (earliest_entry->callback == repeating_timer_marker) {
+                    // Special case repeating timer without making another function call which adds overhead
+                    repeating_timer_t *rpt = (repeating_timer_t *)earliest_entry->user_data;
+                    delta = rpt->callback(rpt) ? rpt->delay_us : 0;
+                } else {
+                    alarm_id_t id = make_alarm_id(pool->ordered_head, earliest_entry->sequence);
+                    delta = earliest_entry->callback(id, earliest_entry->user_data);
+                }
+                if (delta) {
+                    // Non-zero delta means the entry should be kept to fire again
+                    int64_t next_time;
+                    if (delta < 0) {
+                        // delta is (positive) delta from last fire time
+                        next_time = earliest_target - delta;
+                    } else {
+                        // delta is relative to now
+                        next_time = (int64_t) ta_time_us_64(timer) + delta;
+                    }
+                    // Record the new timeout
+                    earliest_entry->target = next_time;
+
+                    // Move to the right point in the ordered list, which is a no-op if we're the only item,
+                    // or belong first anyway.
+                    if (earliest_entry->next >= 0 && next_time - pool->entries[earliest_entry->next].target >= 0) {
+                        // Unlink this item
+                        pool->ordered_head = earliest_entry->next;
+                        int16_t *prev = &pool->ordered_head;
+                        // Find insertion point; note >= as if we add a new item for the same time as another, then it follows
+                        while (*prev >= 0 && (next_time - pool->entries[*prev].target) >= 0) {
+                            prev = &pool->entries[*prev].next;
+                        }
+                        earliest_entry->next = *prev;
+                        *prev = earliest_index;
+                    }
+                } else {
+                    // delta == 0, means we need to remove the item (now rather than with the cancellations below
+                    // as, having fired, its existence has no bearing on the future timeout)
+                    pool->ordered_head = earliest_entry->next;
+                    // We must take the lock to modify the free list
+                    uint32_t save = spin_lock_blocking(pool->lock);
+                    earliest_entry->next = pool->free_head;
+                    pool->free_head = earliest_index;
+                    spin_unlock(pool->lock, save);
                 }
             }
         }
-        spin_unlock(pool->lock, save);
-        if (callback) {
-            int64_t repeat = callback(make_public_id(id_high, next_id), user_data);
-            save = spin_lock_blocking(pool->lock);
-            // todo think more about whether we want to keep calling
-            if (repeat < 0 && pool->alarm_in_progress) {
-                assert(pool->alarm_in_progress == make_public_id(id_high, next_id));
-                add_alarm_under_lock(pool, delayed_by_us(target, (uint64_t)-repeat), callback, user_data, next_id, true, NULL);
-            } else if (repeat > 0 && pool->alarm_in_progress) {
-                assert(pool->alarm_in_progress == make_public_id(id_high, next_id));
-                add_alarm_under_lock(pool, delayed_by_us(get_absolute_time(), (uint64_t)repeat), callback, user_data, next_id,
-                                     true, NULL);
-            } else {
-                // need to return the id to the heap
-                ph_free_node(pool->heap, next_id);
-                (*get_entry_id_high(pool, next_id))++; // we bump it for next use of id
-            }
-            pool->alarm_in_progress = 0;
+        // 3. If we have any new alarms, add them to the ordered list in the correct place
+        if (pool->new_head >= 0) {
+            uint32_t save = spin_lock_blocking(pool->lock);
+            // must re-read new head under lock
+            int16_t new_index = pool->new_head;
+            // clear the list
+            pool->new_head = -1;
             spin_unlock(pool->lock, save);
-            again = true;
+            // insert each of the new items
+            while (new_index >= 0) {
+                alarm_pool_entry_t *new_entry = &pool->entries[new_index];
+                int64_t new_entry_time = new_entry->target;
+                int16_t *prev = &pool->ordered_head;
+                // find insertion point; note >= as if we add a new item for the same time as another, then it follows
+                while (*prev >= 0 && (new_entry_time - pool->entries[*prev].target) >= 0) {
+                    prev = &pool->entries[*prev].next;
+                }
+                int16_t next = *prev;
+                *prev = new_index;
+                new_index = new_entry->next;
+                new_entry->next = next;
+            }
         }
-    } while (again);
+
+        // Now the ordered list is correctly sorted and includes all the alarms including any recently cancelled ones
+
+        // 4. Look at the next alarm
+        earliest_index = pool->ordered_head;
+        if (earliest_index < 0) {
+            // If there is none, set a dummy timeout. This maintains the invariant that there is always
+            // a pending underlying ta_ alarm, such that you can ask the hardware (ta_) "when is the next alarm?",
+            // and get a sensible answer (useful in best_effort_wfe_or_timeout()).
+            //
+            // Since at this point we have nothing to schedule, uphold this invariant by setting a dummy alarm
+            // in the far future. We use half of 32-bit range, to minimise risk of wrapping. Note also
+            // that the default ta_wakes_up_on_or_before using the 32 bit hardware timer alarms requires that
+            // the next timeout be within the next 2^32 us anyway.
+            ta_set_timeout(timer, timer_alarm_num, (int64_t)ta_time_us_64(timer) + (1u << 31));
+            break;
+        }
+
+        // 5. We actually have an item at the head of the ordered list
+        alarm_pool_entry_t *earliest_entry = &pool->entries[earliest_index];
+        earliest_target = earliest_entry->target;
+
+        // 6. Reconfigure the time adapter (hardware) for the next up time
+        ta_set_timeout(timer, timer_alarm_num, earliest_target);
+
+        // 7. Finally remove any pending cancellations now that they (can have) contributed
+        // to the timeout configured above.
+        if (pool->has_pending_cancellations) {
+            pool->has_pending_cancellations = false;
+            __compiler_memory_barrier();
+            int16_t *prev = &pool->ordered_head;
+            for(int16_t index = pool->ordered_head; index != -1; ) {
+                alarm_pool_entry_t *entry = &pool->entries[index];
+                int16_t next = entry->next;
+                // A pending cancellation is marked by a sequence number with bit 15 set
+                if ((int16_t)entry->sequence < 0) {
+                    // Unlink...
+                    *prev = entry->next;
+                    // ... and add it back to the free list (under lock)
+                    uint32_t save = spin_lock_blocking(pool->lock);
+                    entry->next = pool->free_head;
+                    pool->free_head = index;
+                    spin_unlock(pool->lock, save);
+                } else {
+                    prev = &entry->next;
+                }
+                index = next;
+            }
+        }
+        // We will loop if there is another alarm due already
+    } while ((earliest_target - (int64_t)ta_time_us_64(timer)) <= 0);
+    // We always want the timer IRQ to wake a WFE so that best_effort_wfe_or_timeout() will wake up. It will wake
+    // a WFE on its own core by nature of having taken an IRQ, but we do an explicit SEV so it wakes the other core
+    //
+    // Note that it seems tempting to add a __sev() inside the loop, but its not yet clear it has any provable
+    // benefit (and it could only help the other core since our core is pre-empted by thie IRQ), and it defintitely
+    // would cause more wakes to actual waiters on the other core.
+    __sev();
 }
 
-// note the timer is create with IRQs on this core
-alarm_pool_t *alarm_pool_create(uint hardware_alarm_num, uint max_timers) {
-    alarm_pool_t *pool = (alarm_pool_t *) malloc(sizeof(alarm_pool_t));
-    pool->heap = ph_create(max_timers, timer_pool_entry_comparator, pool);
-    pool->entries = (alarm_pool_entry_t *)calloc(max_timers, sizeof(alarm_pool_entry_t));
-    pool->entry_ids_high = (uint8_t *)calloc(max_timers, sizeof(uint8_t));
-    hardware_alarm_claim(hardware_alarm_num);
-    alarm_pool_post_alloc_init(pool, hardware_alarm_num);
-    return pool;
-}
-
-alarm_pool_t *alarm_pool_create_with_unused_hardware_alarm(uint max_timers) {
-    alarm_pool_t *pool = (alarm_pool_t *) malloc(sizeof(alarm_pool_t));
-    pool->heap = ph_create(max_timers, timer_pool_entry_comparator, pool);
-    pool->entries = (alarm_pool_entry_t *)calloc(max_timers, sizeof(alarm_pool_entry_t));
-    pool->entry_ids_high = (uint8_t *)calloc(max_timers, sizeof(uint8_t));
-    alarm_pool_post_alloc_init(pool, (uint)hardware_alarm_claim_unused(true));
-    return pool;
-}
-
-void alarm_pool_post_alloc_init(alarm_pool_t *pool, uint hardware_alarm_num) {
-    hardware_alarm_cancel(hardware_alarm_num);
-    hardware_alarm_set_callback(hardware_alarm_num, alarm_pool_alarm_callback);
+void alarm_pool_post_alloc_init(alarm_pool_t *pool, alarm_pool_timer_t *timer, uint hardware_alarm_num, uint max_timers) {
+    pool->timer = timer;
     pool->lock = spin_lock_instance(next_striped_spin_lock_num());
-    pool->hardware_alarm_num = (uint8_t) hardware_alarm_num;
+    pool->timer_alarm_num = (uint8_t) hardware_alarm_num;
+    invalid_params_if(PICO_TIME, max_timers > 65536);
+    pool->num_entries = (uint16_t)max_timers;
     pool->core_num = (uint8_t) get_core_num();
-    pools[hardware_alarm_num] = pool;
+    pool->new_head = pool->ordered_head = -1;
+    pool->free_head = (int16_t)(max_timers - 1);
+    for(uint i=0;i<max_timers;i++) {
+        pool->entries[i].next = (int16_t)(i-1);
+    }
+    pools[ta_timer_num(timer)][hardware_alarm_num] = pool;
+
+    ta_enable_irq_handler(timer, hardware_alarm_num, alarm_pool_irq_handler);
 }
 
 void alarm_pool_destroy(alarm_pool_t *pool) {
@@ -212,169 +365,96 @@ void alarm_pool_destroy(alarm_pool_t *pool) {
         return;
     }
 #endif
-    assert(pools[pool->hardware_alarm_num] == pool);
-    pools[pool->hardware_alarm_num] = NULL;
-    // todo clear out timers
-    ph_destroy(pool->heap);
-    hardware_alarm_set_callback(pool->hardware_alarm_num, NULL);
-    hardware_alarm_unclaim(pool->hardware_alarm_num);
-    free(pool->entry_ids_high);
+    assert(pool->core_num == get_core_num());
+    ta_disable_irq_handler(pool->timer, pool->timer_alarm_num, alarm_pool_irq_handler);
+    ta_hardware_alarm_unclaim(pool->timer, pool->timer_alarm_num);
+    assert(pools[ta_timer_num(pool->timer)][pool->timer_alarm_num] == pool);
+    pools[ta_timer_num(pool->timer)][pool->timer_alarm_num] = NULL;
     free(pool->entries);
     free(pool);
 }
 
 alarm_id_t alarm_pool_add_alarm_at(alarm_pool_t *pool, absolute_time_t time, alarm_callback_t callback,
                                    void *user_data, bool fire_if_past) {
-    bool missed = false;
-
-    alarm_id_t public_id;
-    do {
-        uint8_t id_high = 0;
-        uint32_t save = spin_lock_blocking(pool->lock);
-
-        pheap_node_id_t id = add_alarm_under_lock(pool, time, callback, user_data, 0, false, &missed);
-        if (id) id_high = *get_entry_id_high(pool, id);
-
-        spin_unlock(pool->lock, save);
-
-        if (!id) {
-            // no space in pheap to allocate an alarm
-            return -1;
-        }
-
-        // note that if missed was true, then the id was never added to the pheap (because we
-        // passed false for create_if_past arg above)
-        public_id = missed ? 0 : make_public_id(id_high, id);
-        if (missed && fire_if_past) {
-            // ... so if fire_if_past == true we call the callback
-            int64_t repeat = callback(public_id, user_data);
-            // if not repeated we have no id to return so set public_id to 0,
-            // otherwise we need to repeat, but will assign a new id next time
-            // todo arguably this does mean that the id passed to the first callback may differ from subsequent calls
-            if (!repeat) {
-                public_id = 0;
-                break;
-            } else if (repeat < 0) {
-                time = delayed_by_us(time, (uint64_t)-repeat);
-            } else {
-                time = delayed_by_us(get_absolute_time(), (uint64_t)repeat);
-            }
-        } else {
-            // either:
-            // a) missed == false && public_id is > 0
-            // b) missed == true && fire_if_past == false && public_id = 0
-            // but we are done in either case
-            break;
-        }
-    } while (true);
-    return public_id;
+    if (!fire_if_past) {
+        absolute_time_t t = get_absolute_time();
+        if (absolute_time_diff_us(t, time) < 0) return 0;
+    }
+    return alarm_pool_add_alarm_at_force_in_context(pool, time, callback, user_data);
 }
 
 alarm_id_t alarm_pool_add_alarm_at_force_in_context(alarm_pool_t *pool, absolute_time_t time, alarm_callback_t callback,
                                                     void *user_data) {
-    bool missed = false;
-
-    uint8_t id_high = 0;
+    // ---- take a free pool entry
     uint32_t save = spin_lock_blocking(pool->lock);
-
-    pheap_node_id_t id = add_alarm_under_lock(pool, time, callback, user_data, 0, true, &missed);
-    if (id) id_high = *get_entry_id_high(pool, id);
-    spin_unlock(pool->lock, save);
-    if (!id) return -1;
-    if (missed) {
-        // we want to fire the timer forcibly because it is in the past. Note that we do
-        // not care about racing with other timers, as it is harmless to have the IRQ
-        // wake up one time too many, we just need to make sure it does wake up
-        hardware_alarm_force_irq(pool->hardware_alarm_num);
+    int16_t index = pool->free_head;
+    alarm_pool_entry_t *entry = &pool->entries[index];
+    if (index >= 0) {
+        // remove from free list
+        pool->free_head = entry->next;
     }
-    return make_public_id(id_high, id);
+    spin_unlock(pool->lock, save);
+    if (index < 0) return PICO_ERROR_GENERIC; // PICO_ERROR_INSUFFICIENT_RESOURCES - not using to preserve previous -1 return code
+
+    // ---- initialize the pool entry
+    entry->callback = callback;
+    entry->user_data = user_data;
+    entry->target = (int64_t)to_us_since_boot(time);
+    uint16_t next_sequence = (entry->sequence + 1) & 0x7fff;
+    if (!next_sequence) next_sequence = 1; // zero is not allowed
+    entry->sequence = next_sequence;
+    alarm_id_t id = make_alarm_id(index, next_sequence);
+
+    // ---- and add it to the new list
+    save = spin_lock_blocking(pool->lock);
+    entry->next = pool->new_head;
+    pool->new_head = index;
+    spin_unlock(pool->lock, save);
+
+    // force the IRQ
+    ta_force_irq(pool->timer, pool->timer_alarm_num);
+    return id;
 }
 
 bool alarm_pool_cancel_alarm(alarm_pool_t *pool, alarm_id_t alarm_id) {
-    if (!alarm_id) return false;
-    bool rc = false;
+    int16_t index = alarm_index(alarm_id);
+    if (index >= pool->num_entries) return false;
+    uint16_t sequence = alarm_sequence(alarm_id);
+    bool canceled = false;
+    alarm_pool_entry_t *entry = &pool->entries[index];
     uint32_t save = spin_lock_blocking(pool->lock);
-    pheap_node_id_t id = (pheap_node_id_t) alarm_id;
-    if (ph_contains_node(pool->heap, id)) {
-        assert(alarm_id != pool->alarm_in_progress); // it shouldn't be in the heap if it is in progress
-        // check we have the right high value
-        uint8_t id_high = (uint8_t)((uint)alarm_id >> 8u * sizeof(pheap_node_id_t));
-        if (id_high == *get_entry_id_high(pool, id)) {
-            rc = ph_remove_and_free_node(pool->heap, id);
-            // note we don't bother to remove the actual hardware alarm timeout...
-            // it will either do callbacks or not depending on other alarms, and reset the next timeout itself
-            assert(rc);
-        }
-    } else {
-        if (alarm_id == pool->alarm_in_progress) {
-            // make sure the alarm doesn't repeat
-            pool->alarm_in_progress = 0;
-        }
+    // note this will not be true if the entry is already canceled (as the entry->sequence
+    // will have the top bit set)
+    uint current_sequence = entry->sequence;
+    if (sequence == current_sequence) {
+        entry->sequence = (uint16_t)(current_sequence | 0x8000);
+        __compiler_memory_barrier();
+        pool->has_pending_cancellations = true;
+        canceled = true;
     }
     spin_unlock(pool->lock, save);
-    return rc;
+    // force the IRQ if we need to clean up an alarm id
+    if (canceled) ta_force_irq(pool->timer, pool->timer_alarm_num);
+    return canceled;
 }
 
-uint alarm_pool_hardware_alarm_num(alarm_pool_t *pool) {
-    return pool->hardware_alarm_num;
+uint alarm_pool_timer_alarm_num(alarm_pool_t *pool) {
+    return pool->timer_alarm_num;
 }
 
 uint alarm_pool_core_num(alarm_pool_t *pool) {
     return pool->core_num;
 }
 
-static void alarm_pool_dump_key(pheap_node_id_t id, void *user_data) {
-    alarm_pool_t *pool = (alarm_pool_t *)user_data;
-#if PICO_ON_DEVICE
-    printf("%lld (hi %02x)", to_us_since_boot(get_entry(pool, id)->target), *get_entry_id_high(pool, id));
-#else
-    printf("%"PRIu64, to_us_since_boot(get_entry(pool, id)->target));
-#endif
-}
-
-static int64_t repeating_timer_callback(__unused alarm_id_t id, void *user_data) {
-    repeating_timer_t *rt = (repeating_timer_t *)user_data;
-    assert(rt->alarm_id == id);
-    if (rt->callback(rt)) {
-        return rt->delay_us;
-    } else {
-        rt->alarm_id = 0;
-        return 0;
-    }
-}
-
-bool alarm_pool_add_repeating_timer_us(alarm_pool_t *pool, int64_t delay_us, repeating_timer_callback_t callback, void *user_data, repeating_timer_t *out) {
-    if (!delay_us) delay_us = 1;
-    out->pool = pool;
-    out->callback = callback;
-    out->delay_us = delay_us;
-    out->user_data = user_data;
-    out->alarm_id = alarm_pool_add_alarm_at(pool, make_timeout_time_us((uint64_t)(delay_us >= 0 ? delay_us : -delay_us)),
-                                            repeating_timer_callback, out, true);
-    // note that if out->alarm_id is 0, then the callback was called during the above call (fire_if_past == true)
-    // and then the callback removed itself.
-    return out->alarm_id >= 0;
-}
-
-bool cancel_repeating_timer(repeating_timer_t *timer) {
-    bool rc = false;
-    if (timer->alarm_id) {
-        rc = alarm_pool_cancel_alarm(timer->pool, timer->alarm_id);
-        timer->alarm_id = 0;
-    }
-    return rc;
-}
-
-void alarm_pool_dump(alarm_pool_t *pool) {
-    uint32_t save = spin_lock_blocking(pool->lock);
-    ph_dump(pool->heap, alarm_pool_dump_key, pool);
-    spin_unlock(pool->lock, save);
-}
-
 #if !PICO_TIME_DEFAULT_ALARM_POOL_DISABLED
 static int64_t sleep_until_callback(__unused alarm_id_t id, __unused void *user_data) {
+#if PICO_TIME_USE_SLEEP_NOTIFIER
     uint32_t save = spin_lock_blocking(sleep_notifier.spin_lock);
     lock_internal_spin_unlock_with_notify(&sleep_notifier, save);
+#else
+    // note this implementation is copied in pico_sync_test.c and should be updated if this code is
+    __sev(); // signal event in case the waiter is on the other core
+#endif
     return 0;
 }
 #endif
@@ -396,8 +476,15 @@ void sleep_until(absolute_time_t t) {
         if (add_alarm_at(t_before, sleep_until_callback, NULL, false) >= 0) {
             // able to add alarm for just before the time
             while (!time_reached(t_before)) {
+#if PICO_TIME_USE_SLEEP_NOTIFIER
                 uint32_t save = spin_lock_blocking(sleep_notifier.spin_lock);
                 lock_internal_spin_unlock_with_wait(&sleep_notifier, save);
+#else
+                // note __wfe() is sufficient here because the add_alarm always causes an IRQ which calls
+                // sleep_until_callback() which also does a __sev() - the irq itself will wake us up if on the same core
+                __wfe();
+#endif
+                blocked_waiter_wakeup(false);
             }
         }
     }
@@ -420,7 +507,7 @@ void sleep_us(uint64_t us) {
         absolute_time_t t = make_timeout_time_us(us - PICO_TIME_SLEEP_OVERHEAD_ADJUST_US);
         sync_internal_yield_until_before(t);
 
-        // then wait the rest of thw way
+        // then wait the rest of the way
         busy_wait_until(t);
     }
 #endif
@@ -437,15 +524,55 @@ bool best_effort_wfe_or_timeout(absolute_time_t timeout_timestamp) {
         return time_reached(timeout_timestamp);
     } else {
         alarm_id_t id;
-        id = add_alarm_at(timeout_timestamp, sleep_until_callback, NULL, false);
-        if (id <= 0) {
-            tight_loop_contents();
+        // note that as of SDK 2.0.0 calling add_alarm_at always causes a SEV. What we really
+        // want to do is cause an IRQ at the specified time in the future if there is not
+        // an IRQ already happening before then. The problem is that the IRQ may be happening on the
+        // other core, so taking an IRQ is the only way to get the state protection.
+        //
+        // Therefore, we make a compromise; we will set the alarm, if we won't wake up before the right time
+        // already. This means that repeated calls to this function with the same timeout will work correctly
+        // after the first one! This is fine, because we ask callers to use a polling loop on another
+        // event variable when using this function.
+        //
+        // For this to work, we require that once we have set an alarm, an SEV happens no later than that, even
+        // if we cancel the alarm as we do below. Therefore, the IRQ handler (which is always enabled) will
+        // never set its wakeup time to a later value, but instead wake up once and then wake up again.
+        //
+        // This overhead when canceling alarms is a small price to pay for the much simpler/faster/cleaner
+        // implementation that relies on the IRQ handler (on a single core) being the only state accessor.
+        //
+        // Note also, that the use of software spin locks on RP2350 to access state would always cause a SEV
+        // due to use of LDREX etc., so actually using spin locks to protect the state would be worse.
+        //
+        // alarm_pool_irq_handler() maintains the invariant that there is *always* a pending alarm
+        // (if there are no scheduled callbacks then it adds a dummy alarm with a long interval),
+        // so we can directly query the hardware to determine the next wakeup:
+        if (ta_wakes_up_on_or_before(alarm_pool_get_default()->timer, alarm_pool_get_default()->timer_alarm_num,
+                                     (int64_t)to_us_since_boot(timeout_timestamp))) {
+            // if we are called repeatedly for a timeout in the past, we won't have an event - but in any case, it has already past!
+            if (time_reached(timeout_timestamp)) return true;
+
+            // we already are waking up at or before when we want to (possibly due to us having been called
+            // before in a loop), so we can do an actual WFE. Note we rely on the fact that the alarm pool IRQ
+            // handler always does an explicit SEV, since it may be on the other core.
+            __wfe();
             return time_reached(timeout_timestamp);
         } else {
-            __wfe();
-            // we need to clean up if it wasn't us that caused the wfe; if it was this will be a noop.
-            cancel_alarm(id);
-            return time_reached(timeout_timestamp);
+            id = add_alarm_at(timeout_timestamp, sleep_until_callback, NULL, false);
+            if (id <= 0) {
+                tight_loop_contents();
+                return time_reached(timeout_timestamp);
+            } else {
+                if (!time_reached(timeout_timestamp)) {
+                    // ^ at the point above the timer hadn't fired, so it is safe
+                    // to wait; the event will happen due to IRQ at some point between
+                    // then and the correct wakeup time
+                    __wfe();
+                }
+                // we need to clean up if it wasn't us that caused the wfe; if it was this will be a noop.
+                cancel_alarm(id);
+                return time_reached(timeout_timestamp);
+            }
         }
     }
 #else
@@ -453,3 +580,75 @@ bool best_effort_wfe_or_timeout(absolute_time_t timeout_timestamp) {
     return time_reached(timeout_timestamp);
 #endif
 }
+
+bool alarm_pool_add_repeating_timer_us(alarm_pool_t *pool, int64_t delay_us, repeating_timer_callback_t callback, void *user_data, repeating_timer_t *out) {
+    if (!delay_us) delay_us = 1;
+    out->pool = pool;
+    out->callback = callback;
+    out->delay_us = delay_us;
+    out->user_data = user_data;
+    out->alarm_id = alarm_pool_add_alarm_at(pool, make_timeout_time_us((uint64_t)(delay_us >= 0 ? delay_us : -delay_us)),
+                                            repeating_timer_marker, out, true);
+    return out->alarm_id > 0;
+}
+
+bool cancel_repeating_timer(repeating_timer_t *timer) {
+    bool rc = false;
+    if (timer->alarm_id) {
+        rc = alarm_pool_cancel_alarm(timer->pool, timer->alarm_id);
+        timer->alarm_id = 0;
+    }
+    return rc;
+}
+
+alarm_pool_timer_t *alarm_pool_timer_for_timer_num(uint timer_num) {
+    return ta_timer_instance(timer_num);
+}
+
+alarm_pool_timer_t *alarm_pool_get_default_timer(void) {
+    return ta_default_timer_instance();
+}
+
+int64_t alarm_pool_remaining_alarm_time_us(alarm_pool_t *pool, alarm_id_t alarm_id) {
+    // note there is no point distinguishing between invalid alarm_id and timer passed,
+    // since an alarm_id that has fired without being re-enabled becomes logically invalid after
+    // that point anyway
+    int64_t rc = -1;
+    int16_t index = alarm_index(alarm_id);
+    if ((uint16_t)index < pool->num_entries) {
+        uint16_t sequence = alarm_sequence(alarm_id);
+        alarm_pool_entry_t *entry = &pool->entries[index];
+        if (entry->sequence == sequence) {
+            uint32_t save = spin_lock_blocking(pool->lock);
+            int16_t search_index = pool->ordered_head;
+            while (search_index >= 0) {
+                entry = &pool->entries[search_index];
+                if (index == search_index) {
+                    if (entry->sequence == sequence) {
+                        rc = entry->target - (int64_t) ta_time_us_64(pool->timer);
+                    }
+                    break;
+                }
+                search_index = entry->next;
+            }
+            spin_unlock(pool->lock, save);
+        }
+    }
+    return rc;
+}
+
+int32_t alarm_pool_remaining_alarm_time_ms(alarm_pool_t *pool, alarm_id_t alarm_id) {
+    int64_t rc = alarm_pool_remaining_alarm_time_us(pool, alarm_id);
+    if (rc >= 0) rc /= 1000;
+    return rc >= INT32_MAX ? INT32_MAX : (int32_t) rc;
+}
+
+#if !PICO_TIME_DEFAULT_ALARM_POOL_DISABLED
+int64_t remaining_alarm_time_us(alarm_id_t alarm_id) {
+    return alarm_pool_remaining_alarm_time_us(alarm_pool_get_default(), alarm_id);
+}
+
+int32_t remaining_alarm_time_ms(alarm_id_t alarm_id) {
+    return alarm_pool_remaining_alarm_time_ms(alarm_pool_get_default(), alarm_id);
+}
+#endif

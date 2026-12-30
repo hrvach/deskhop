@@ -121,6 +121,12 @@ void _configure_flash_cs(enum gpio_override gpo, uint pin_index) {
                   IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
 }
 
+#if PICO_RP2350
+#define CS_BIT SIO_GPIO_HI_IN_QSPI_CSN_BITS
+#else
+#define CS_BIT (1u << CS_PIN_INDEX)
+#endif
+
 bool is_bootsel_pressed(void) {
   const uint CS_PIN_INDEX = 1;
   uint32_t flags = save_and_disable_interrupts();
@@ -130,7 +136,7 @@ bool is_bootsel_pressed(void) {
   sleep_us(20);
 
   /* Button pressed pulls pin DOWN, so invert */
-  bool button_pressed = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
+  bool button_pressed = !(sio_hw->gpio_hi_in & CS_BIT);
 
   /* Restore chip select state */
   _configure_flash_cs(GPIO_OVERRIDE_NORMAL, CS_PIN_INDEX);

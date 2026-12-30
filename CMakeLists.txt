@@ -12,12 +12,15 @@ option(DH_DEBUG_CDC_FLASH "Enable CDC command to trigger bootloader mode" OFF)
 ## Hardware Configuration
 set(DP_PIN_DEFAULT 14 CACHE STRING "Default USB D+ Pin Number")
 set(PIO_USE_TINYUSB 1 CACHE STRING "Make TinyUSB Manage the PIO USB Port")
-set(PICO_BOARD "pico")
+set(PICO_BOARD "pico" CACHE STRING "pico (RP2040) or pico2 (RP2350)")
 
 ## Pico SDK Configuration
 set(PICO_SDK_FETCH_FROM_GIT off)
 set(PICO_SDK_PATH ${CMAKE_CURRENT_LIST_DIR}/pico-sdk)
 set(SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src)
+
+## Build without picotool, misc/bin2uf2.py makes the UF2 file
+set(PICO_NO_PICOTOOL 1)
 include(${PICO_SDK_PATH}/pico_sdk_import.cmake)
 
 ## Project Setup
@@ -27,7 +30,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(PICO_COPY_TO_RAM 1)
 
 ## Compiler Flags
-set(CMAKE_C_FLAGS "-Ofast -Wall -mcpu=cortex-m0plus -mtune=cortex-m0plus -fstack-usage")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Ofast -Wall -fstack-usage")
 
 ## Initialize Pico SDK
 pico_sdk_init()
@@ -118,6 +121,9 @@ target_compile_definitions(${binary}
 
     # Give the crystal more startup time (32 ms) during cold boot
     PICO_XOSC_STARTUP_DELAY_MULTIPLIER=32
+
+    # Tell Pico 2 where the program starts, because boot2 comes first (Pico ignores this)
+    PICO_CRT0_INCLUDE_PICOBIN_VECTOR_TABLE_ITEM=1
 )
 
 ## Support building a debug version
@@ -149,7 +155,7 @@ add_custom_command(
     COMMAND python3 ${CMAKE_SOURCE_DIR}/misc/crc32.py ${binary}.bin ${binary}.crc ${FIRMWARE_VERSION}
     COMMAND ${CMAKE_OBJCOPY} --update-section .section_metadata=${binary}.crc ${binary}.elf
     COMMAND ${CMAKE_OBJCOPY} -O binary ${binary}.elf ${binary}.bin
-    COMMAND ${CMAKE_BINARY_DIR}/elf2uf2/elf2uf2 ${binary}.elf ${binary}.uf2
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/misc/bin2uf2.py ${binary}.bin ${binary}.uf2 ${PICO_BOARD}
     COMMENT "Update CRC32 section to match the actual binary"  
 )
 

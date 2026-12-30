@@ -13,13 +13,13 @@
 #include "hardware/regs/xosc.h"
 #include "hardware/xosc.h"
 
-#if XOSC_KHZ < (1 * KHZ) || XOSC_KHZ > (50 * KHZ)
+#if XOSC_HZ < (1 * MHZ) || XOSC_HZ > (50 * MHZ)
 // Note: Although an external clock can be supplied up to 50 MHz, the maximum frequency the
-// XOSC cell is specified to work with a crystal is less, please see the RP2040 Datasheet.
-#error XOSC_KHZ must be in the range 1,000-50,000KHz i.e. 1-50MHz XOSC frequency
+// XOSC cell is specified to work with a crystal is less, please see the appropriate RP-series datasheet.
+#error XOSC_HZ must be in the range 1,000,000-50,000,000 i.e. 1-50MHz XOSC frequency
 #endif
 
-#define STARTUP_DELAY (((XOSC_KHZ + 128) / 256) * PICO_XOSC_STARTUP_DELAY_MULTIPLIER)
+#define STARTUP_DELAY ((((XOSC_HZ / KHZ) + 128) / 256) * PICO_XOSC_STARTUP_DELAY_MULTIPLIER)
 
 // The DELAY field in xosc_hw->startup is 14 bits wide.
 #if STARTUP_DELAY >= (1 << 13)
@@ -27,8 +27,17 @@
 #endif
 
 void xosc_init(void) {
-    // Assumes 1-15 MHz input, checked above.
+#if PICO_RP2040 || PICO_XOSC_FREQ_RANGE_MAX <= 15 // RP2040 only has this range
     xosc_hw->ctrl = XOSC_CTRL_FREQ_RANGE_VALUE_1_15MHZ;
+#elif PICO_XOSC_FREQ_RANGE_MAX <= 30
+    xosc_hw->ctrl = XOSC_CTRL_FREQ_RANGE_VALUE_10_30MHZ;
+#elif PICO_XOSC_FREQ_RANGE_MAX <= 60
+    xosc_hw->ctrl = XOSC_CTRL_FREQ_RANGE_VALUE_25_60MHZ;
+#elif PICO_XOSC_FREQ_RANGE_MAX <= 100
+    xosc_hw->ctrl = XOSC_CTRL_FREQ_RANGE_VALUE_40_100MHZ;
+#else
+    #error PICO_XOSC_FREQ_RANGE_MAX is too large, maximum is 100
+#endif
 
     // Set xosc startup delay
     xosc_hw->startup = STARTUP_DELAY;
@@ -37,7 +46,9 @@ void xosc_init(void) {
     hw_set_bits(&xosc_hw->ctrl, XOSC_CTRL_ENABLE_VALUE_ENABLE << XOSC_CTRL_ENABLE_LSB);
 
     // Wait for XOSC to be stable
-    while(!(xosc_hw->status & XOSC_STATUS_STABLE_BITS));
+    while(!(xosc_hw->status & XOSC_STATUS_STABLE_BITS)) {
+        tight_loop_contents();
+    }
 }
 
 void xosc_disable(void) {
@@ -46,12 +57,16 @@ void xosc_disable(void) {
     tmp |= (XOSC_CTRL_ENABLE_VALUE_DISABLE << XOSC_CTRL_ENABLE_LSB);
     xosc_hw->ctrl = tmp;
     // Wait for stable to go away
-    while(xosc_hw->status & XOSC_STATUS_STABLE_BITS);
+    while(xosc_hw->status & XOSC_STATUS_STABLE_BITS) {
+        tight_loop_contents();
+    }
 }
 
 void xosc_dormant(void) {
     // WARNING: This stops the xosc until woken up by an irq
     xosc_hw->dormant = XOSC_DORMANT_VALUE_DORMANT;
     // Wait for it to become stable once woken up
-    while(!(xosc_hw->status & XOSC_STATUS_STABLE_BITS));
+    while(!(xosc_hw->status & XOSC_STATUS_STABLE_BITS)) {
+        tight_loop_contents();
+    }
 }

@@ -85,8 +85,15 @@ int board_autoprobe(void) {
     for (int i=0; i<seq_len; i++) {
         if (probing_sequence[i])
             gpio_pull_up(BOARD_A_RX);
-        else
+        else {
             gpio_pull_down(BOARD_A_RX);
+#if PICO_RP2350
+            /* Input can get stuck high (erratum E9), turning it off for a moment releases it */
+            gpio_set_input_enabled(BOARD_A_RX, false);
+            sleep_us(100);
+            gpio_set_input_enabled(BOARD_A_RX, true);
+#endif
+        }
 
         /* Wait for value to settle */
         sleep_ms(3);
