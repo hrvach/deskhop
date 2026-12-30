@@ -225,29 +225,51 @@ static bool send_keyboard_report(hid_keyboard_report_t *report) {
     return tud_hid_keyboard_report(REPORT_ID_KEYBOARD, report->modifier, report->keycode);
 }
 
+static bool keyboard_has_input(const hid_keyboard_report_t *report) {
+    if (report->modifier)
+        return true;
+
+    for (size_t i = 0; i < sizeof(report->keycode); i++) {
+        if (report->keycode[i])
+            return true;
+    }
+
+    return false;
+}
+
 void process_kbd_queue_task(device_t *state) {
+    /* One USB device per Pico, with this task as the only queue consumer. */
+    static bool release_pending = false;
     hid_keyboard_report_t report;
 
-    /* If we're not connected, we have nowhere to send reports to. */
-    if (!state->tud_connected)
+    if (!state->tud_connected) {
+        release_pending = false;
+        return;
+    }
+
+    /* After resume, deliver the deferred release before any newer input. */
+    bool suspended = tud_suspended();
+    if (release_pending && !suspended) {
+        report = (hid_keyboard_report_t){0};
+    } else if (!queue_try_peek(&state->kbd_queue, &report)) {
+        return;
+    }
+
+    if (suspended) {
+        /* Coalesce releases so they neither wake the host nor block a keypress. */
+        if (keyboard_has_input(&report))
+            tud_remote_wakeup();
+        else if (queue_try_remove(&state->kbd_queue, &report))
+            release_pending = true;
+        return;
+    }
+
+    if (!tud_hid_n_ready(ITF_NUM_HID) || !send_keyboard_report(&report))
         return;
 
-    /* Peek first, if there is anything there... */
-    if (!queue_try_peek(&state->kbd_queue, &report))
-        return;
-
-    /* If we are suspended, let's wake the host up */
-    if (tud_suspended())
-        tud_remote_wakeup();
-
-    /* If it's not ok to send yet, we'll try on the next pass */
-    if (!tud_hid_n_ready(ITF_NUM_HID))
-        return;
-
-    bool succeeded = send_keyboard_report(&report);
-
-    /* ... then we can remove it from the queue. Race conditions shouldn't happen [tm] */
-    if (succeeded)
+    if (release_pending)
+        release_pending = false;
+    else
         queue_try_remove(&state->kbd_queue, &report);
 }
 
