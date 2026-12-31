@@ -20,6 +20,10 @@
 
 #define CFG_TUSB_OS OPT_OS_PICO
 
+// Number of USB events that can wait to be processed.
+#define CFG_TUD_TASK_QUEUE_SZ 32
+#define CFG_TUH_TASK_QUEUE_SZ 32
+
 /*==============================================================================
  *  Device Mode Configuration
  *  Settings specific to USB device mode operation.
@@ -100,6 +104,9 @@ extern int dh_debug_printf(const char *__restrict __format, ...);
 // Buffer sizes for CDC RX and TX.
 #define CFG_TUD_CDC_RX_BUFSIZE 64
 #define CFG_TUD_CDC_TX_BUFSIZE 64
+
+// CDC endpoint packet size.
+#define CFG_TUD_CDC_EP_BUFSIZE 64
 
 // Line coding settings to use on CDC enumeration.
 #define CFG_TUH_CDC_LINE_CODING_ON_ENUM \

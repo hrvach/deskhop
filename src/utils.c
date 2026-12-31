@@ -9,6 +9,8 @@
  * See the file LICENSE for the full license text.
  */
 
+#include <stdio.h>
+
 #include "main.h"
 
 /* ================================================== *

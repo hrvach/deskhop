@@ -45,7 +45,7 @@ void serial_init() {
  * ================================================== */
 
 void pio_usb_host_config(device_t *state) {
-    /* tuh_configure() must be called before tuh_init() */
+    /* tuh_configure() must be called before tuh_rhport_init() */
     static pio_usb_configuration_t config = PIO_USB_DEFAULT_CONFIG;
     config.pin_dp                         = PIO_USB_DP_PIN_DEFAULT;
 
@@ -56,7 +56,8 @@ void pio_usb_host_config(device_t *state) {
     tuh_configure(BOARD_TUH_RHPORT, TUH_CFGID_RPI_PIO_USB_CONFIGURATION, &config);
 
     /* Initialize and configure TinyUSB Host */
-    tuh_init(1);
+    const tusb_rhport_init_t host_config = {.role = TUSB_ROLE_HOST, .speed = TUSB_SPEED_FULL};
+    tuh_rhport_init(BOARD_TUH_RHPORT, &host_config);
 }
 
 /* ================================================== *
@@ -255,7 +256,8 @@ void initial_setup(device_t *state) {
     multicore_reset_core1();
 
     /* Initialize and configure TinyUSB Device */
-    tud_init(BOARD_TUD_RHPORT);
+    const tusb_rhport_init_t device_config = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL};
+    tud_rhport_init(BOARD_TUD_RHPORT, &device_config);
 
     /* Initialize and configure TinyUSB Host */
     pio_usb_host_config(state);

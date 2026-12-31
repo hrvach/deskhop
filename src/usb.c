@@ -325,6 +325,11 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
     tuh_hid_receive_report(dev_addr, instance);
 }
 
+/* Reading a report failed, keep asking. By default, TinyUSB gives up on a device that answers with a stall. */
+void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t instance, xfer_result_t result) {
+    tuh_hid_receive_report(dev_addr, instance);
+}
+
 /* Set protocol in a callback. This is tied to an interface, not a specific report ID */
 void tuh_hid_set_protocol_complete_cb(uint8_t dev_addr, uint8_t idx, uint8_t protocol) {
     if (dev_addr > MAX_DEVICES || idx >= MAX_INTERFACES)

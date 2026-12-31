@@ -1,9 +1,9 @@
-cmake_minimum_required(VERSION 3.6)
+cmake_minimum_required(VERSION 3.20)
 
 ## Version Configuration.
 ## Define e.g. 0.72 as major 0 and minor 72
 set(VERSION_MAJOR 0)
-set(VERSION_MINOR 81)
+set(VERSION_MINOR 82)
 
 ## Release Type Selection
 option(DH_DEBUG "Build a debug version" OFF)
